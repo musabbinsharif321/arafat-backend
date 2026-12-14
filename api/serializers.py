@@ -984,20 +984,20 @@ class UserSerializer(serializers.ModelSerializer):
 
     def get_role(self, obj):
         if hasattr(obj, 'profile') and obj.profile and obj.profile.role:
-            return obj.profile.role
+            return 'viewer' if obj.profile.role == 'staff' else obj.profile.role
         if obj.is_superuser:
             return 'developer'
-        return 'staff'
+        return 'viewer'
 
     def get_role_display(self, obj):
         if hasattr(obj, 'profile') and obj.profile:
             return obj.profile.get_role_display()
-        return 'ডেভেলপার' if obj.is_superuser else 'স্টাফ'
+        return 'ডেভেলপার' if obj.is_superuser else 'ভিউয়ার'
 
     def get_role_badge(self, obj):
         if hasattr(obj, 'profile') and obj.profile:
             return obj.profile.role_display_badge
-        return '🛠️ ডেভেলপার' if obj.is_superuser else '👔 স্টাফ'
+        return '🛠️ ডেভেলপার' if obj.is_superuser else '👁️ ভিউয়ার'
 
     def get_full_name(self, obj):
         if hasattr(obj, 'profile') and obj.profile and obj.profile.full_name:

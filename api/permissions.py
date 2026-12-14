@@ -8,7 +8,7 @@ def get_user_role(user):
         return 'developer'
     if hasattr(user, 'profile') and user.profile and user.profile.role:
         return user.profile.role
-    return 'staff'
+    return 'viewer'
 
 class RoleBasedAccessPermission(permissions.BasePermission):
     """
@@ -18,7 +18,7 @@ class RoleBasedAccessPermission(permissions.BasePermission):
        - Full access across all modules (parties, products, expenses, banks, hawlats, settings, users, etc.).
        - Can create new transactions/invoices (POST) and view them (GET).
        - STRICTLY FORBIDDEN from editing (PUT/PATCH) or deleting (DELETE) transactions/invoices.
-    3. 'staff':
+    3. 'viewer':
        - Read-only access (SAFE_METHODS: GET, HEAD, OPTIONS) on all resources.
        - CANNOT create (POST), edit (PUT/PATCH), or delete (DELETE) anything (View Only).
     """
@@ -38,11 +38,11 @@ class RoleBasedAccessPermission(permissions.BasePermission):
         if role == 'developer':
             return True
 
-        # 2. Staff is strictly read-only across the entire system
-        if role == 'staff':
+        # 2. Viewer is strictly read-only across the entire system
+        if role in ('viewer', 'staff'):
             if request.method in permissions.SAFE_METHODS:
                 return True
-            raise PermissionDenied('স্টাফ হিসেবে আপনার কোনো তথ্য তৈরি, পরিবর্তন বা মুছে ফেলার অনুমতি নেই (শুধুমাত্র দেখার অনুমতি রয়েছে)।')
+            raise PermissionDenied('ভিউয়ার হিসেবে আপনার কোনো তথ্য তৈরি, পরিবর্তন বা মুছে ফেলার অনুমতি নেই (শুধুমাত্র দেখার অনুমতি রয়েছে)।')
 
         # 3. Admin permissions
         if role == 'admin':
@@ -81,10 +81,10 @@ class RoleBasedAccessPermission(permissions.BasePermission):
         if role == 'developer':
             return True
 
-        if role == 'staff':
+        if role in ('viewer', 'staff'):
             if request.method in permissions.SAFE_METHODS:
                 return True
-            raise PermissionDenied('স্টাফ হিসেবে আপনার কোনো তথ্য পরিবর্তন বা মুছে ফেলার অনুমতি নেই।')
+            raise PermissionDenied('ভিউয়ার হিসেবে আপনার কোনো তথ্য পরিবর্তন বা মুছে ফেলার অনুমতি নেই।')
 
         if role == 'admin':
             view_name = getattr(view, 'basename', '') or getattr(view, '__class__', {}).__name__.lower()

@@ -245,12 +245,11 @@ class UserProfile(models.Model):
     ROLE_CHOICES = [
         ('developer', 'ডেভেলপার (Developer - Full Access & Invoice Edit/Delete)'),
         ('admin', 'অ্যাডমিন (Admin - All Operations Except Invoice Edit/Delete)'),
-        ('manager', 'ম্যানেজার (Manager - Sales, Purchases & Transactions)'),
-        ('staff', 'স্টাফ (Staff - View Only)'),
+        ('viewer', 'ভিউয়ার (Viewer - View Only)'),
     ]
 
     user = models.OneToOneField('auth.User', on_delete=models.CASCADE, related_name='profile')
-    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='staff')
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='viewer')
     full_name = models.CharField(max_length=255, blank=True, null=True)
     phone = models.CharField(max_length=50, blank=True, null=True)
     avatar = models.TextField(blank=True, null=True)
@@ -267,10 +266,8 @@ class UserProfile(models.Model):
             return '🛠️ ডেভেলপার (সর্বোচ্চ ক্ষমতা)'
         elif self.role == 'admin':
             return '👑 অ্যাডমিন (ইনভয়েস এডিট/ডিলিট ব্যতীত সব ক্ষমতা)'
-        elif self.role == 'manager':
-            return '💼 ম্যানেজার (বিক্রয় ও লেনদেন এন্ট্রি ক্ষমতা)'
-        elif self.role == 'staff':
-            return '👔 স্টাফ (শুধুমাত্র দেখার অনুমতি)'
+        elif self.role in ('viewer', 'staff'):
+            return '👁️ ভিউয়ার (শুধুমাত্র দেখার অনুমতি)'
         return self.role
 
 

@@ -1259,7 +1259,7 @@ class LogoutView(APIView):
 
 class UserManagementViewSet(viewsets.ModelViewSet):
     """
-    Admin-only endpoint for managing Dokan ERP users (Admin, Manager, Staff, Developer).
+    Admin-only endpoint for managing Dokan ERP users (Admin, Viewer, Developer).
     Allows giving Gmail access, revoking access (is_active), and assigning specific roles.
     """
     queryset = User.objects.all().order_by('-date_joined')
@@ -1270,7 +1270,9 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         email = request.data.get('email', '').strip().lower()
         username = request.data.get('username', '').strip()
         password = request.data.get('password', '').strip()
-        role = request.data.get('role', 'staff').strip()
+        role = request.data.get('role', 'viewer').strip()
+        if role == 'staff':
+            role = 'viewer'
         full_name = request.data.get('full_name', '').strip()
         phone = request.data.get('phone', '').strip()
         is_active = request.data.get('is_active', True)
@@ -1359,15 +1361,14 @@ class UserManagementViewSet(viewsets.ModelViewSet):
             user.is_active = bool(is_active)
 
         if role:
+            if role == 'staff':
+                role = 'viewer'
             if role == 'developer':
                 user.is_superuser = True
                 user.is_staff = True
             elif role == 'admin':
                 user.is_superuser = False
                 user.is_staff = True
-            elif role == 'manager':
-                user.is_superuser = False
-                user.is_staff = False
             else:
                 user.is_superuser = False
                 user.is_staff = False
