@@ -93,6 +93,7 @@ class Product(models.Model):
     category = models.ForeignKey(Category, on_delete=models.SET_NULL, null=True, blank=True, related_name='products')
     category_name = models.CharField(max_length=100, blank=True, null=True)
     opening_stock = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
+    opening_purchase_price = models.DecimalField(max_digits=12, decimal_places=2, default=0.00, null=True, blank=True)
     stock = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     min_stock = models.DecimalField(max_digits=10, decimal_places=2, default=5)
     unit = models.CharField(max_length=50, default='পিস')
@@ -106,8 +107,11 @@ class Product(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     def save(self, *args, **kwargs):
-        if not self.pk and (self.opening_stock is None or self.opening_stock == 0) and self.stock:
-            self.opening_stock = self.stock
+        if not self.pk:
+            if (self.opening_stock is None or self.opening_stock == 0) and self.stock:
+                self.opening_stock = self.stock
+            if (self.opening_purchase_price is None or self.opening_purchase_price == 0) and self.purchase_price:
+                self.opening_purchase_price = self.purchase_price
         super().save(*args, **kwargs)
 
     def __str__(self):
@@ -180,9 +184,11 @@ class Transaction(models.Model):
             last_id = Transaction.objects.order_by('-id').first()
             next_id = (last_id.id + 1) if last_id else 1
             self.invoice_no = f"INV-{year}-{next_id:04d}"
-        if self.party and not self.party_name:
-            self.party_name = self.party.name
-            self.party_phone = self.party.phone
+        if self.party:
+            if not self.party_name:
+                self.party_name = self.party.name
+            if not self.party_phone:
+                self.party_phone = self.party.phone
         super().save(*args, **kwargs)
 
     def __str__(self):
@@ -286,5 +292,26 @@ def create_or_update_user_profile(sender, instance, created, **kwargs):
                 'full_name': (f"{instance.first_name} {instance.last_name}".strip()) or instance.username
             }
         )
+
+
+class InvoiceEditLog(models.Model):
+    transaction = models.ForeignKey(Transaction, on_delete=models.SET_NULL, null=True, blank=True, related_name='edit_logs')
+    invoice_no = models.CharField(max_length=100, db_index=True)
+    transaction_type = models.CharField(max_length=30, db_index=True)
+    edited_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    edited_by_name = models.CharField(max_length=255, blank=True, default='')
+    edited_by_role = models.CharField(max_length=50, blank=True, default='')
+    reason = models.TextField(blank=True, default='')
+    summary = models.TextField(blank=True, default='')
+    changes = models.JSONField(default=list, blank=True)
+    items_diff = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f"{self.invoice_no} edited by {self.edited_by_name} at {self.created_at}"
+
 
 

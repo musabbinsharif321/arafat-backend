@@ -11,6 +11,7 @@ from .views import (
     ExpenseCategoryViewSet,
     ExpenseViewSet,
     HawlatViewSet,
+    InvoiceEditLogViewSet,
     DashboardStatsView,
     LoginView,
     MeView,
@@ -31,6 +32,7 @@ router.register(r'transactions', TransactionViewSet, basename='transaction')
 router.register(r'expense-categories', ExpenseCategoryViewSet, basename='expense-category')
 router.register(r'expenses', ExpenseViewSet, basename='expense')
 router.register(r'hawlats', HawlatViewSet, basename='hawlat')
+router.register(r'edit-logs', InvoiceEditLogViewSet, basename='edit-log')
 router.register(r'auth/users', UserManagementViewSet, basename='auth-users')
 
 urlpatterns = [

@@ -18,20 +18,35 @@ def recalculate_product_stock_and_cost(product_or_id):
     else:
         product = product_or_id
 
+    # Lock initial opening_purchase_price once if opening_stock exists so repeated edits never drift cost
+    raw_open_price = product.opening_purchase_price
+    has_open_price = raw_open_price is not None and float(raw_open_price) > 0
+    initial_open_price = float(raw_open_price) if has_open_price else (
+        float(product.purchase_price or 0.0) if float(product.opening_stock or 0.0) > 0 else 0.0
+    )
+    if float(product.opening_stock or 0.0) > 0 and not has_open_price and initial_open_price > 0:
+        product.opening_purchase_price = Decimal(str(round(initial_open_price, 2)))
+        product.save(update_fields=['opening_purchase_price'])
+
     items = (
         TransactionItem.objects
         .filter(product=product)
         .select_related('transaction')
+        .prefetch_related('transaction__items')
         .order_by('transaction__created_at', 'transaction__id', 'id')
     )
 
     if not items.exists():
         product.stock = product.opening_stock or Decimal('0.00')
-        product.save(update_fields=['stock'])
+        update_cols = ['stock']
+        if initial_open_price > 0:
+            product.purchase_price = Decimal(str(round(initial_open_price, 2)))
+            update_cols.append('purchase_price')
+        product.save(update_fields=update_cols)
         return product
 
     running_stock = float(product.opening_stock or 0.0)
-    running_purchase_price = float(product.purchase_price or 0.0)
+    running_purchase_price = initial_open_price
 
     for item in items:
         tx = item.transaction
@@ -103,17 +118,24 @@ def generate_product_cost_log(product_or_id):
     else:
         product = product_or_id
 
+    raw_open_price = product.opening_purchase_price
+    has_open_price = raw_open_price is not None and float(raw_open_price) > 0
+    initial_open_price = float(raw_open_price) if has_open_price else (
+        float(product.purchase_price or 0.0) if float(product.opening_stock or 0.0) > 0 else 0.0
+    )
+
     items = (
         TransactionItem.objects
         .filter(product=product)
         .select_related('transaction', 'transaction__party')
+        .prefetch_related('transaction__items')
         .order_by('transaction__created_at', 'transaction__id', 'id')
     )
 
     items_list = list(items)
     logs = []
     running_stock = float(product.opening_stock or 0.0)
-    running_purchase_price = float(product.purchase_price or 0.0)
+    running_purchase_price = initial_open_price
     any_prior_edited = False
 
     if product.opening_stock and float(product.opening_stock) > 0:
@@ -125,13 +147,13 @@ def generate_product_cost_log(product_or_id):
             'party_name': 'দোকান মজুদ',
             'quantity': float(product.opening_stock),
             'unit': product.unit,
-            'unit_price': float(product.purchase_price or 0.0),
-            'landed_price': float(product.purchase_price or 0.0),
+            'unit_price': round(initial_open_price, 2),
+            'landed_price': round(initial_open_price, 2),
             'extra_cost_per_unit': 0.0,
             'stock_before': 0.0,
             'stock_after': float(product.opening_stock),
             'cost_before': 0.0,
-            'cost_after': float(product.purchase_price or 0.0),
+            'cost_after': round(initial_open_price, 2),
             'formula': f"প্রারম্ভিক মজুদ: {float(product.opening_stock)} {product.unit}",
             'is_edited': False,
             'edited_at': '',

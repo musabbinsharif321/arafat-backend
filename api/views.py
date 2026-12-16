@@ -26,7 +26,8 @@ from .models import (
     ExpenseCategory,
     Expense,
     Hawlat,
-    UserProfile
+    UserProfile,
+    InvoiceEditLog
 )
 from .serializers import (
     ShopSettingsSerializer,
@@ -36,6 +37,7 @@ from .serializers import (
     ProductSerializer,
     BankSerializer,
     TransactionSerializer,
+    InvoiceEditLogSerializer,
     ExpenseCategorySerializer,
     ExpenseSerializer,
     HawlatSerializer,
@@ -877,22 +879,14 @@ class TransactionViewSet(viewsets.ModelViewSet):
 
     def update(self, request, *args, **kwargs):
         role = get_user_role(request.user)
-        if role == 'admin':
-            forbidden_edit_fields = {'items', 'total_amount', 'subtotal', 'party', 'party_id', 'transaction_type', 'discount'}
-            if isinstance(request.data, dict) and any(k in request.data for k in forbidden_edit_fields):
-                return Response({'detail': 'ইনভয়েস বা লেনদেনের পণ্য তালিকা, মোট টাকা বা খরিদ্দার সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
-        elif role != 'developer':
-            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+        if role not in ['admin', 'developer']:
+            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) ও ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
         return super().update(request, *args, **kwargs)
 
     def partial_update(self, request, *args, **kwargs):
         role = get_user_role(request.user)
-        if role == 'admin':
-            forbidden_edit_fields = {'items', 'total_amount', 'subtotal', 'party', 'party_id', 'transaction_type', 'discount'}
-            if isinstance(request.data, dict) and any(k in request.data for k in forbidden_edit_fields):
-                return Response({'detail': 'ইনভয়েস বা লেনদেনের পণ্য তালিকা, মোট টাকা বা খরিদ্দার সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
-        elif role != 'developer':
-            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+        if role not in ['admin', 'developer']:
+            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) ও ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
         return super().partial_update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
@@ -917,9 +911,11 @@ class TransactionViewSet(viewsets.ModelViewSet):
         return Response({'detail': 'ইনভয়েস সফলভাবে অনুমোদন করা হয়েছে', 'data': serializer.data}, status=status.HTTP_200_OK)
 
     def perform_destroy(self, instance):
+        import json
         from .serializers import recalculate_party_balances, recalculate_product_stock_and_cost
         old_party = Party.objects.filter(id=instance.party_id).first() if instance.party_id else None
         was_active = instance.status not in ['pending', 'draft', 'cancelled', 'rejected']
+        old_notes = instance.notes or ''
 
         affected_product_ids = set(instance.items.exclude(product__isnull=True).values_list('product_id', flat=True))
         for item in instance.items.filter(product__isnull=True):
@@ -933,9 +929,47 @@ class TransactionViewSet(viewsets.ModelViewSet):
         if old_party and was_active:
             recalculate_party_balances(old_party)
 
+        if was_active and old_notes.strip().startswith('{'):
+            try:
+                meta_val = json.loads(old_notes.split('\n')[0])
+                eng_id_val = meta_val.get('engineerId') or meta_val.get('selectedEngineerId')
+                if eng_id_val and str(eng_id_val).isdigit():
+                    eng_obj = Party.objects.filter(id=int(eng_id_val), party_type='engineer').first()
+                    if eng_obj:
+                        recalculate_party_balances(eng_obj)
+            except Exception:
+                pass
+
         if was_active:
             for pid in affected_product_ids:
                 recalculate_product_stock_and_cost(pid)
+
+
+class InvoiceEditLogViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = InvoiceEditLog.objects.all().order_by('-created_at', '-id')
+    serializer_class = InvoiceEditLogSerializer
+    permission_classes = [RoleBasedAccessPermission]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        tx_type = self.request.query_params.get('transaction_type')
+        tx_id = self.request.query_params.get('transaction_id')
+        search = self.request.query_params.get('search')
+
+        if tx_type:
+            types = [t.strip() for t in tx_type.split(',') if t.strip()]
+            if types:
+                qs = qs.filter(transaction_type__in=types)
+        if tx_id and str(tx_id).isdigit():
+            qs = qs.filter(transaction_id=int(tx_id))
+        if search:
+            qs = qs.filter(
+                Q(invoice_no__icontains=search) |
+                Q(edited_by_name__icontains=search) |
+                Q(summary__icontains=search) |
+                Q(reason__icontains=search)
+            )
+        return qs[:200]
 
 class ExpenseCategoryViewSet(viewsets.ModelViewSet):
     queryset = ExpenseCategory.objects.all().order_by('name')

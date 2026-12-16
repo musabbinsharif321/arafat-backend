@@ -11,7 +11,8 @@ from .models import (
     TransactionItem,
     ExpenseCategory,
     Expense,
-    Hawlat
+    Hawlat,
+    InvoiceEditLog
 )
 
 class ShopSettingsSerializer(serializers.ModelSerializer):
@@ -620,6 +621,463 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
 
 from .services import recalculate_product_stock_and_cost
 
+
+def calculate_historical_party_balance_before_tx(party, tx):
+    """
+    Computes the exact balance of `party` chronologically strictly prior to `tx`
+    (created_at < tx.created_at, or same created_at and id < tx.id).
+    Ensures editing an old invoice months later never overwrites previousBalance with today's balance.
+    """
+    if not party or not tx or not tx.created_at:
+        return Decimal('0.00')
+    import json
+    from django.db.models import Sum, Q
+
+    prior_filter = Q(created_at__lt=tx.created_at) | (Q(created_at=tx.created_at) & Q(id__lt=tx.id))
+    base_qs = (
+        Transaction.objects.filter(party=party)
+        .filter(prior_filter)
+        .exclude(id=tx.id)
+        .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+    )
+
+    is_supplier = party.party_type in ['supplier', 'both']
+    if is_supplier and tx.transaction_type == 'purchase':
+        purchases = base_qs.filter(transaction_type='purchase')
+        purchases_tot = Decimal('0.00')
+        for p_tx in purchases:
+            amt = Decimal(str(p_tx.total_amount or 0))
+            if p_tx.notes and p_tx.notes.strip().startswith('{'):
+                try:
+                    meta = json.loads(p_tx.notes.split('\n')[0])
+                    ship_payer = meta.get('shippingPayer', 'shop')
+                    labor_payer = meta.get('laborPayer', 'shop')
+                    ship = Decimal(str(meta.get('shippingCost') or meta.get('shipping_cost') or meta.get('transportCost') or 0)) if ship_payer != 'supplier' else Decimal('0.00')
+                    lab = Decimal(str(meta.get('laborCost') or meta.get('labor_cost') or 0)) if labor_payer != 'supplier' else Decimal('0.00')
+                    amt = max(Decimal('0.00'), amt - (ship + lab))
+                except Exception:
+                    pass
+            purchases_tot += amt
+
+        purchases_paid = purchases.aggregate(p=Sum('paid_amount'))['p'] or Decimal('0.00')
+        payments_agg = base_qs.filter(transaction_type='payment_out').aggregate(p=Sum('paid_amount'), d=Sum('discount'))
+        payments_tot = (payments_agg['p'] or Decimal('0.00')) + (payments_agg['d'] or Decimal('0.00'))
+        returns_agg = base_qs.filter(transaction_type='purchase_return').aggregate(r=Sum('total_amount'), p=Sum('paid_amount'))
+        net_purchase_returns = (returns_agg['r'] or Decimal('0.00')) - (returns_agg['p'] or Decimal('0.00'))
+        loans_tot = base_qs.filter(transaction_type='loan_in').aggregate(s=Sum('total_amount'))['s'] or Decimal('0.00')
+        return (party.opening_balance or Decimal('0.00')) + purchases_tot + loans_tot - purchases_paid - payments_tot - net_purchase_returns
+
+    sales_tot = base_qs.filter(transaction_type='sale').aggregate(s=Sum('total_amount'))['s'] or Decimal('0.00')
+    sales_paid = base_qs.filter(transaction_type='sale').aggregate(p=Sum('paid_amount'))['p'] or Decimal('0.00')
+    payments_agg = base_qs.filter(transaction_type='payment_in').aggregate(p=Sum('paid_amount'), d=Sum('discount'))
+    payments_tot = (payments_agg['p'] or Decimal('0.00')) + (payments_agg['d'] or Decimal('0.00'))
+    payments_out_tot = base_qs.filter(transaction_type='payment_out').aggregate(p=Sum('paid_amount'))['p'] or Decimal('0.00')
+    returns_tot = Decimal('0.00')
+    returns_refund_paid = Decimal('0.00')
+    for r_tx in base_qs.filter(transaction_type='sale_return'):
+        amt = Decimal(str(r_tx.total_amount or 0))
+        if r_tx.notes and r_tx.notes.strip().startswith('{'):
+            try:
+                meta = json.loads(r_tx.notes.split('\n')[0])
+                cust_charges = Decimal(str(meta.get('customerPayableCharges') or 0))
+                if cust_charges > 0:
+                    amt = max(Decimal('0.00'), amt - cust_charges)
+            except Exception:
+                pass
+        returns_tot += amt
+        returns_refund_paid += Decimal(str(r_tx.paid_amount or 0))
+    net_returns_adjusted = returns_tot - returns_refund_paid
+    return (party.opening_balance or Decimal('0.00')) + sales_tot - sales_paid - payments_tot + payments_out_tot - net_returns_adjusted
+
+
+def sync_linked_drawer_records_on_invoice_edit(instance, meta):
+    """
+    When an invoice with already-paid drawer shipping/labor is edited:
+    - If a charge was reduced or set to 0, automatically updates/deletes the linked
+      Expense & payment_out records and clamps PaidAmount so Cash Balance stays 100% accurate
+      and no stale 'Overpaid' item sits in the drawer.
+    - If a charge was increased above PaidAmount, marks status partial/unpaid so only the
+      extra difference appears in the drawer as remaining due.
+    - Updates party name in linked Expense notes if customer/supplier changed.
+    """
+    inv_no = (instance.invoice_no or '').strip()
+    if not inv_no or not isinstance(meta, dict):
+        return False
+
+    from django.db.models import Q
+    meta_changed = False
+    tx_type = instance.transaction_type
+
+    linked_expenses = list(
+        Expense.objects.filter(Q(title__icontains=inv_no) | Q(notes__icontains=inv_no))
+    )
+    linked_pouts = list(
+        Transaction.objects.filter(transaction_type='payment_out', notes__icontains=inv_no)
+    )
+
+    def _adjust_records(exp_predicate, pout_predicate, new_cost_dec):
+        for exp in linked_expenses:
+            if exp_predicate(exp):
+                if new_cost_dec <= Decimal('0.00'):
+                    exp.delete()
+                else:
+                    update_f = []
+                    if Decimal(str(exp.amount or 0)) != new_cost_dec:
+                        exp.amount = new_cost_dec
+                        update_f.append('amount')
+                    if update_f:
+                        exp.save(update_fields=update_f)
+        for po in linked_pouts:
+            if pout_predicate(po):
+                if new_cost_dec <= Decimal('0.00'):
+                    po.delete()
+                else:
+                    if Decimal(str(po.total_amount or 0)) != new_cost_dec or Decimal(str(po.paid_amount or 0)) != new_cost_dec:
+                        po.total_amount = new_cost_dec
+                        po.paid_amount = new_cost_dec
+                        po.save(update_fields=['total_amount', 'paid_amount'])
+
+    # Update customer/supplier name inside linked Expense notes if party changed
+    if instance.party_name:
+        import re
+        for exp in linked_expenses:
+            if exp.pk and exp.notes and ('গ্রাহক:' in exp.notes or 'সাপ্লায়ার:' in exp.notes):
+                updated_note = re.sub(
+                    r'(গ্রাহক:\s*|সাপ্লায়ার:\s*)([^|]+)',
+                    lambda m: f"{m.group(1)}{instance.party_name} ",
+                    exp.notes,
+                    count=1,
+                )
+                if updated_note != exp.notes:
+                    exp.notes = updated_note
+                    exp.save(update_fields=['notes'])
+
+    if tx_type == 'purchase':
+        ship_payer = meta.get('shippingPayer', 'shop')
+        ship_cost = Decimal(str(meta.get('shippingCost') or meta.get('transportCost') or 0)) if ship_payer != 'supplier' else Decimal('0.00')
+        ship_paid = Decimal(str(meta.get('shippingPaidAmount') if meta.get('shippingPaidAmount') is not None else (ship_cost if meta.get('shippingStatus') == 'paid' else 0)))
+        if ship_paid > ship_cost:
+            meta['shippingPaidAmount'] = float(ship_cost)
+            meta['shippingStatus'] = 'paid' if ship_cost > 0 else 'pending'
+            meta_changed = True
+            _adjust_records(
+                lambda e: any(k in (e.title or '') for k in ['পরিবহন', 'গাড়ি ভাড়া', 'ভাড়া']),
+                lambda p: 'isShippingExpense' in (p.notes or '') or 'গাড়ি ভাড়া পরিশোধ' in (p.notes or ''),
+                ship_cost,
+            )
+        elif ship_cost > ship_paid > Decimal('0.00') and meta.get('shippingStatus') == 'paid':
+            meta['shippingStatus'] = 'partial'
+            meta_changed = True
+
+        labor_payer = meta.get('laborPayer', 'shop')
+        lab_cost = Decimal(str(meta.get('laborCost') or 0)) if labor_payer != 'supplier' else Decimal('0.00')
+        lab_paid = Decimal(str(meta.get('laborPaidAmount') if meta.get('laborPaidAmount') is not None else (lab_cost if meta.get('laborStatus') == 'paid' else 0)))
+        if lab_paid > lab_cost:
+            meta['laborPaidAmount'] = float(lab_cost)
+            meta['laborStatus'] = 'paid' if lab_cost > 0 else 'pending'
+            meta_changed = True
+            _adjust_records(
+                lambda e: any(k in (e.title or '') for k in ['আনলোডিং', 'লেবার', 'খালাস']),
+                lambda p: 'isLaborExpense' in (p.notes or '') or 'লেবার খরচ পরিশোধ' in (p.notes or ''),
+                lab_cost,
+            )
+        elif lab_cost > lab_paid > Decimal('0.00') and meta.get('laborStatus') == 'paid':
+            meta['laborStatus'] = 'partial'
+            meta_changed = True
+
+    elif tx_type in ['sale', 'sale_return']:
+        # 1. Sales / Return Shipping
+        s_ship_cost = Decimal(str(meta.get('shippingCost') if meta.get('shippingCost') is not None else (meta.get('transportCost') or 0)))
+        is_s_ship_paid = bool(meta.get('salesShippingPaid') or meta.get('shippingPaid'))
+        s_ship_paid = Decimal(str(meta.get('salesShippingPaidAmount') if meta.get('salesShippingPaidAmount') is not None else (meta.get('shippingPaidAmount') if meta.get('shippingPaidAmount') is not None else (s_ship_cost if is_s_ship_paid else 0))))
+        if s_ship_paid > s_ship_cost:
+            meta['salesShippingPaidAmount'] = float(s_ship_cost)
+            meta['shippingPaidAmount'] = float(s_ship_cost)
+            meta['salesShippingPaid'] = bool(s_ship_cost > 0)
+            meta['shippingPaid'] = bool(s_ship_cost > 0)
+            meta['shippingStatus'] = 'paid' if s_ship_cost > 0 else 'pending'
+            meta_changed = True
+            _adjust_records(
+                lambda e: any(k in (e.title or '') for k in ['পরিবহন', 'গাড়ি ভাড়া', 'ভাড়া']),
+                lambda p: 'isShippingExpense' in (p.notes or '') or 'গাড়ি ভাড়া পরিশোধ' in (p.notes or ''),
+                s_ship_cost,
+            )
+        elif s_ship_cost > s_ship_paid > Decimal('0.00') and is_s_ship_paid:
+            meta['salesShippingPaid'] = False
+            meta['shippingPaid'] = False
+            meta['shippingStatus'] = 'partial'
+            meta_changed = True
+
+        # 2. Cement Loading
+        c_bags = Decimal(str(meta.get('cementTotalBags') or 0))
+        c_rate = Decimal(str(meta.get('cementLaborRate') or 0))
+        c_raw = Decimal(str(meta.get('cementLaborCost') or meta.get('cementLoadingCharge') or 0))
+        c_load_cost = c_raw if c_raw > 0 else (c_bags * c_rate if (c_bags > 0 and c_rate > 0) else Decimal('0.00'))
+        c_load_paid = Decimal(str(meta.get('cementLoadingPaidAmount') if meta.get('cementLoadingPaidAmount') is not None else (c_load_cost if meta.get('cementLoadingPaid') else 0)))
+        if c_load_paid > c_load_cost:
+            meta['cementLoadingPaidAmount'] = float(c_load_cost)
+            meta['cementLoadingPaid'] = bool(c_load_cost > 0)
+            meta_changed = True
+            _adjust_records(
+                lambda e: 'লোডিং' in (e.title or '') and 'আনলোডিং' not in (e.title or '') and 'রড' not in (e.title or ''),
+                lambda p: '"type":"loading"' in (p.notes or '').replace(' ', '') or 'সিমেন্ট লোডিং' in (p.notes or ''),
+                c_load_cost,
+            )
+        elif c_load_cost > c_load_paid > Decimal('0.00') and meta.get('cementLoadingPaid'):
+            meta['cementLoadingPaid'] = False
+            meta_changed = True
+
+        # 3. Rod Loading
+        r_kg = Decimal(str(meta.get('rodRingTotalKg') or 0))
+        r_rate = Decimal(str(meta.get('rodLaborRate') or 0))
+        r_raw = Decimal(str(meta.get('rodLaborCost') if meta.get('rodLaborCost') is not None else (r_kg * r_rate if meta.get('chargeCalcMode') == 'rate' else (meta.get('laborCost') or 0))))
+        r_load_cost = r_raw if r_raw > 0 else (r_kg * r_rate)
+        r_load_paid = Decimal(str(meta.get('rodLaborPaidAmount') if meta.get('rodLaborPaidAmount') is not None else (r_load_cost if meta.get('rodLaborPaid') else 0)))
+        if r_load_paid > r_load_cost:
+            meta['rodLaborPaidAmount'] = float(r_load_cost)
+            meta['rodLaborPaid'] = bool(r_load_cost > 0)
+            meta_changed = True
+            _adjust_records(
+                lambda e: 'রড' in (e.title or '') and 'আনলোডিং' not in (e.title or ''),
+                lambda p: '"type":"rod_loading"' in (p.notes or '').replace(' ', '') or 'রড লোডিং' in (p.notes or ''),
+                r_load_cost,
+            )
+        elif r_load_cost > r_load_paid > Decimal('0.00') and meta.get('rodLaborPaid'):
+            meta['rodLaborPaid'] = False
+            meta_changed = True
+
+        # 4. Cement Unloading
+        cu_rate = Decimal(str(meta.get('cementUnloadingRate') or 0))
+        cu_raw = Decimal(str(meta.get('cementUnloadingCost') if meta.get('cementUnloadingCost') is not None else (c_bags * cu_rate)))
+        cu_cost = cu_raw if cu_raw > 0 else (c_bags * cu_rate)
+        cu_paid = Decimal(str(meta.get('cementUnloadingPaidAmount') if meta.get('cementUnloadingPaidAmount') is not None else (cu_cost if meta.get('cementUnloadingPaid') else 0)))
+        if cu_paid > cu_cost:
+            meta['cementUnloadingPaidAmount'] = float(cu_cost)
+            meta['cementUnloadingPaid'] = bool(cu_cost > 0)
+            meta_changed = True
+            _adjust_records(
+                lambda e: 'আনলোডিং' in (e.title or '') and 'রড' not in (e.title or ''),
+                lambda p: '"type":"cement_unloading"' in (p.notes or '').replace(' ', '') or 'সিমেন্ট আনলোডিং' in (p.notes or ''),
+                cu_cost,
+            )
+        elif cu_cost > cu_paid > Decimal('0.00') and meta.get('cementUnloadingPaid'):
+            meta['cementUnloadingPaid'] = False
+            meta_changed = True
+
+        # 5. Rod Unloading
+        ru_rate = Decimal(str(meta.get('rodUnloadingRate') or 0))
+        ru_raw = Decimal(str(meta.get('rodUnloadingCost') if meta.get('rodUnloadingCost') is not None else (r_kg * ru_rate)))
+        ru_cost = ru_raw if ru_raw > 0 else (r_kg * ru_rate)
+        ru_paid = Decimal(str(meta.get('rodUnloadingPaidAmount') if meta.get('rodUnloadingPaidAmount') is not None else (ru_cost if meta.get('rodUnloadingPaid') else 0)))
+        if ru_paid > ru_cost:
+            meta['rodUnloadingPaidAmount'] = float(ru_cost)
+            meta['rodUnloadingPaid'] = bool(ru_cost > 0)
+            meta_changed = True
+            _adjust_records(
+                lambda e: 'রড' in (e.title or '') and 'আনলোডিং' in (e.title or ''),
+                lambda p: '"type":"rod_unloading"' in (p.notes or '').replace(' ', '') or 'রড আনলোডিং' in (p.notes or ''),
+                ru_cost,
+            )
+        elif ru_cost > ru_paid > Decimal('0.00') and meta.get('rodUnloadingPaid'):
+            meta['rodUnloadingPaid'] = False
+            meta_changed = True
+
+    return meta_changed
+
+
+def _parse_tx_meta(notes_val):
+    import json
+    if notes_val and isinstance(notes_val, str) and notes_val.strip().startswith('{'):
+        try:
+            obj = json.loads(notes_val.split('\n')[0])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return {}
+
+
+def _snapshot_transaction(tx):
+    meta = _parse_tx_meta(tx.notes)
+    return {
+        'invoice_no': tx.invoice_no or f'TX-{tx.id}',
+        'transaction_type': 'order' if (meta.get('isOrder') and not meta.get('invoiced')) else tx.transaction_type,
+        'party_name': tx.party_name or (tx.party.name if tx.party else ''),
+        'site_name': tx.site_name or meta.get('siteName') or '',
+        'engineer_name': meta.get('engineerName') or '',
+        'subtotal': float(tx.subtotal or 0),
+        'discount': float(tx.discount or 0),
+        'shipping_cost': float(meta.get('shippingCost') or meta.get('transportCost') or 0),
+        'labor_cost': float(meta.get('laborCost') or 0),
+        'rod_labor_cost': float(meta.get('rodLaborCost') or 0),
+        'rod_unloading_cost': float(meta.get('rodUnloadingCost') or 0),
+        'cement_labor_cost': float(meta.get('cementLaborCost') or meta.get('cementLoadingCharge') or 0),
+        'cement_unloading_cost': float(meta.get('cementUnloadingCost') or 0),
+        'total_amount': float(tx.total_amount or 0),
+        'paid_amount': float(tx.paid_amount or 0),
+        'due_amount': float(tx.due_amount or 0),
+        'payment_method': tx.payment_method or '',
+        'status': tx.status or '',
+        'user_note': meta.get('userNote') or '',
+        'edit_reason': meta.get('editReason') or '',
+        'items': [
+            {
+                'product_name': it.product_name or (it.product.name if it.product else ''),
+                'quantity': float(it.quantity or 0),
+                'price': float(it.price or 0),
+                'unit': it.unit or '',
+                'total': float(it.total or 0),
+            }
+            for it in tx.items.all().order_by('id')
+        ],
+    }
+
+
+def _record_invoice_edit_log(instance, before_snap, request_user=None, explicit_reason=''):
+    after_snap = _snapshot_transaction(instance)
+
+    field_specs = [
+        ('party_name', 'কাস্টমার / সাপ্লায়ার', 'str'),
+        ('site_name', 'সাইট', 'str'),
+        ('engineer_name', 'ইঞ্জিনিয়ার', 'str'),
+        ('subtotal', 'পণ্যের মূল্য (Subtotal)', 'money'),
+        ('discount', 'ছাড় (Discount)', 'money'),
+        ('shipping_cost', 'গাড়ি ভাড়া', 'money'),
+        ('labor_cost', 'লেবার খরচ', 'money'),
+        ('rod_labor_cost', 'রড লোডিং লেবার', 'money'),
+        ('rod_unloading_cost', 'রড আনলোডিং লেবার', 'money'),
+        ('cement_labor_cost', 'সিমেন্ট লোডিং লেবার', 'money'),
+        ('cement_unloading_cost', 'সিমেন্ট আনলোডিং লেবার', 'money'),
+        ('total_amount', 'সর্বমোট বিল', 'money'),
+        ('paid_amount', 'পরিশোধিত টাকা', 'money'),
+        ('due_amount', 'বকেয়া', 'money'),
+        ('payment_method', 'পেমেন্ট মাধ্যম', 'str'),
+        ('status', 'স্ট্যাটাস', 'str'),
+        ('user_note', 'মন্তব্য / নোট', 'str'),
+    ]
+
+    changes = []
+    for key, label, kind in field_specs:
+        old_v = before_snap.get(key)
+        new_v = after_snap.get(key)
+        if kind == 'money':
+            if round(float(old_v or 0), 2) != round(float(new_v or 0), 2):
+                changes.append({
+                    'field': key,
+                    'label': label,
+                    'old_value': f'৳ {round(float(old_v or 0), 2):,.2f}',
+                    'new_value': f'৳ {round(float(new_v or 0), 2):,.2f}',
+                })
+        else:
+            o_str = str(old_v or '').strip()
+            n_str = str(new_v or '').strip()
+            if o_str != n_str:
+                changes.append({
+                    'field': key,
+                    'label': label,
+                    'old_value': o_str or '—',
+                    'new_value': n_str or '—',
+                })
+
+    old_map = {}
+    for it in before_snap.get('items', []):
+        old_map.setdefault(it['product_name'], []).append(it)
+    new_map = {}
+    for it in after_snap.get('items', []):
+        new_map.setdefault(it['product_name'], []).append(it)
+
+    items_diff = []
+    all_names = list(dict.fromkeys(list(old_map.keys()) + list(new_map.keys())))
+    for pname in all_names:
+        o_list = old_map.get(pname, [])
+        n_list = new_map.get(pname, [])
+        max_len = max(len(o_list), len(n_list))
+        for idx in range(max_len):
+            o_it = o_list[idx] if idx < len(o_list) else None
+            n_it = n_list[idx] if idx < len(n_list) else None
+            if o_it and not n_it:
+                items_diff.append({
+                    'action': 'removed',
+                    'product_name': pname,
+                    'unit': o_it['unit'],
+                    'old_qty': o_it['quantity'],
+                    'new_qty': 0,
+                    'old_price': o_it['price'],
+                    'new_price': 0,
+                    'old_total': o_it['total'],
+                    'new_total': 0,
+                })
+            elif n_it and not o_it:
+                items_diff.append({
+                    'action': 'added',
+                    'product_name': pname,
+                    'unit': n_it['unit'],
+                    'old_qty': 0,
+                    'new_qty': n_it['quantity'],
+                    'old_price': 0,
+                    'new_price': n_it['price'],
+                    'old_total': 0,
+                    'new_total': n_it['total'],
+                })
+            elif o_it and n_it:
+                if (
+                    round(o_it['quantity'], 2) != round(n_it['quantity'], 2)
+                    or round(o_it['price'], 2) != round(n_it['price'], 2)
+                    or round(o_it['total'], 2) != round(n_it['total'], 2)
+                ):
+                    items_diff.append({
+                        'action': 'updated',
+                        'product_name': pname,
+                        'unit': n_it['unit'] or o_it['unit'],
+                        'old_qty': o_it['quantity'],
+                        'new_qty': n_it['quantity'],
+                        'old_price': o_it['price'],
+                        'new_price': n_it['price'],
+                        'old_total': o_it['total'],
+                        'new_total': n_it['total'],
+                    })
+
+    if not changes and not items_diff:
+        return None
+
+    summary_parts = [f"{c['label']}: {c['old_value']} ➔ {c['new_value']}" for c in changes[:3]]
+    if items_diff:
+        summary_parts.append(f"পণ্য তালিকা: {len(items_diff)}টি পরিবর্তন")
+    summary_text = ' | '.join(summary_parts)
+
+    reason_text = str(explicit_reason or after_snap.get('edit_reason') or '').strip()
+    editor_name = ''
+    editor_role = ''
+    editor_user = None
+    if request_user and getattr(request_user, 'is_authenticated', False):
+        editor_user = request_user
+        if hasattr(request_user, 'profile') and request_user.profile:
+            editor_name = request_user.profile.full_name or request_user.username
+            editor_role = request_user.profile.role
+        else:
+            editor_name = f"{request_user.first_name} {request_user.last_name}".strip() or request_user.username
+            editor_role = 'developer' if request_user.is_superuser else 'admin'
+
+    return InvoiceEditLog.objects.create(
+        transaction=instance,
+        invoice_no=after_snap['invoice_no'],
+        transaction_type=after_snap['transaction_type'],
+        edited_by=editor_user,
+        edited_by_name=editor_name or 'সিস্টেম',
+        edited_by_role=editor_role or 'admin',
+        reason=reason_text,
+        summary=summary_text,
+        changes=changes,
+        items_diff=items_diff,
+    )
+
+
+class InvoiceEditLogSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = InvoiceEditLog
+        fields = '__all__'
+
+
 class TransactionSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(read_only=True)
     invoice_no = serializers.CharField(required=False, allow_blank=True, allow_null=True)
@@ -649,14 +1107,11 @@ class TransactionSerializer(serializers.ModelSerializer):
 
         # Enforce balance check on money outflows (purchase, payment_out, or sale_return) only when active/approved
         if tx_type in ['purchase', 'payment_out', 'sale_return'] and curr_status not in ['pending', 'draft', 'cancelled', 'rejected']:
-            exclude_id = self.instance.id if self.instance else None
-            cash_bal, bank_bal = get_available_balances(exclude_tx_id=exclude_id)
-            
-            notes_val = attrs.get('notes') or (self.instance.notes if self.instance else '')
+            import json
+            notes_val = attrs.get('notes') if 'notes' in attrs else (self.instance.notes if self.instance else '')
             meta = {}
             if notes_val and notes_val.strip().startswith('{'):
                 try:
-                    import json
                     meta = json.loads(notes_val.split('\n')[0])
                 except Exception:
                     meta = {}
@@ -664,47 +1119,81 @@ class TransactionSerializer(serializers.ModelSerializer):
             is_bank_to_bank = 'banktobank' in pay_method or meta.get('paymentMethodName') == 'BankToBank' or 'bank_to_bank' in str(meta).lower()
             is_cheque = any(c in pay_method for c in ['cheque', 'check']) or meta.get('paymentMethodName') == 'Cheque'
 
-            # Calculate additional cash paid for shipping and labor (only when paid directly by shop)
             ship_payer = meta.get('shippingPayer', 'shop')
             labor_payer = meta.get('laborPayer', 'shop')
             ship_paid = Decimal(str(meta.get('shippingPaidAmount') or (meta.get('shippingCost') if meta.get('shippingStatus') == 'paid' else 0) or 0)) if ship_payer != 'supplier' else Decimal('0.00')
             lab_paid = Decimal(str(meta.get('laborPaidAmount') or (meta.get('laborCost') if meta.get('laborStatus') == 'paid' else 0) or 0)) if labor_payer != 'supplier' else Decimal('0.00')
             extra_cash_expenses = ship_paid + lab_paid
 
+            # Compute how much cash/bank was ALREADY deducted by this existing active transaction
+            old_bank_out = Decimal('0.00')
+            old_cash_out = Decimal('0.00')
+            old_bank_key = ''
+            if self.instance and self.instance.status not in ['pending', 'draft', 'cancelled', 'rejected']:
+                old_meta = {}
+                if self.instance.notes and self.instance.notes.strip().startswith('{'):
+                    try:
+                        old_meta = json.loads(self.instance.notes.split('\n')[0])
+                    except Exception:
+                        old_meta = {}
+                old_pm = (self.instance.payment_method or 'cash').lower()
+                old_is_bank = (
+                    'banktobank' in old_pm
+                    or old_meta.get('paymentMethodName') == 'BankToBank'
+                    or 'bank_to_bank' in str(old_meta).lower()
+                    or any(c in old_pm for c in ['cheque', 'check'])
+                    or old_meta.get('paymentMethodName') == 'Cheque'
+                )
+                old_paid_val = Decimal(str(self.instance.paid_amount or 0))
+                old_s_payer = old_meta.get('shippingPayer', 'shop')
+                old_l_payer = old_meta.get('laborPayer', 'shop')
+                old_s_paid = Decimal(str(old_meta.get('shippingPaidAmount') or (old_meta.get('shippingCost') if old_meta.get('shippingStatus') == 'paid' else 0) or 0)) if old_s_payer != 'supplier' else Decimal('0.00')
+                old_l_paid = Decimal(str(old_meta.get('laborPaidAmount') or (old_meta.get('laborCost') if old_meta.get('laborStatus') == 'paid' else 0) or 0)) if old_l_payer != 'supplier' else Decimal('0.00')
+                old_bank_key = str(old_meta.get('bankId') or old_meta.get('bank_id') or old_meta.get('selectedShopBank') or old_meta.get('bankName') or old_meta.get('chequeBank') or '').strip().lower()
+                if old_is_bank:
+                    old_bank_out = old_paid_val
+                    old_cash_out = old_s_paid + old_l_paid
+                else:
+                    old_cash_out = old_paid_val + old_s_paid + old_l_paid
+
+            # Current available balances (already reflects any active existing transactions & drawer Expenses)
+            curr_cash_bal, curr_bank_bal = get_available_balances()
+
             if is_bank_to_bank or is_cheque:
-                # Bank-to-Bank and Cheque: Check the specifically selected bank account for goods payment
                 target_bank = None
                 bank_id = meta.get('bankId') or meta.get('bank_id')
                 bank_name = meta.get('selectedShopBank') or meta.get('bankName') or meta.get('chequeBank')
-                if bank_id:
+                new_bank_key = str(bank_id or bank_name or '').strip().lower()
+                if bank_id and str(bank_id).isdigit():
                     target_bank = Bank.objects.filter(id=int(bank_id)).first()
                 elif bank_name:
                     clean_bn = str(bank_name).split(' - ')[0].split(' (')[0].strip()
                     target_bank = Bank.objects.filter(name__icontains=clean_bn).first()
 
-                avail_balance = target_bank.balance if target_bank else bank_bal
+                avail_balance = target_bank.balance if target_bank else curr_bank_bal
                 bank_label = f"'{target_bank.name}'" if target_bank else "ব্যাংক"
-                if paid_amt > avail_balance:
+                net_bank_needed = paid_amt - (old_bank_out if new_bank_key == old_bank_key else Decimal('0.00'))
+                if net_bank_needed > Decimal('0.00') and net_bank_needed > avail_balance:
                     raise serializers.ValidationError({
-                        'paid_amount': f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (নির্বাচিত {bank_label} একাউন্ট ব্যালেন্স: ৳ {avail_balance:,.2f}, পেমেন্ট দিতে চাচ্ছেন: ৳ {paid_amt:,.2f})। অনুগ্রহ করে আগে এই ব্যাংক একাউন্টে ব্যালেন্স জমা করুন অথবা বাকি চালান হিসেবে কাটুন।"
+                        'paid_amount': f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (নির্বাচিত {bank_label} একাউন্ট ব্যালেন্স: ৳ {avail_balance:,.2f}, অতিরিক্ত পেমেন্ট দিতে চাচ্ছেন: ৳ {net_bank_needed:,.2f})। অনুগ্রহ করে আগে এই ব্যাংক একাউন্টে ব্যালেন্স জমা করুন অথবা বাকি চালান হিসেবে কাটুন।"
                     })
-                
-                # Check cash balance for shipping and labor if paid in cash
-                if extra_cash_expenses > 0 and extra_cash_expenses > cash_bal:
+
+                net_cash_needed = extra_cash_expenses - old_cash_out
+                if net_cash_needed > Decimal('0.00') and net_cash_needed > curr_cash_bal:
                     raise serializers.ValidationError({
-                        'paid_amount': f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {cash_bal:,.2f}, গাড়ি ভাড়া ও লেবার বাবদ নগদ পরিশোধ করতে চাচ্ছেন: ৳ {extra_cash_expenses:,.2f} [গাড়ি ভাড়া: ৳ {ship_paid:,.2f}, লেবার: ৳ {lab_paid:,.2f}])। ক্যাশে পর্যাপ্ত ব্যালেন্স না থাকলে গাড়ি ভাড়া/লেবার নগদ পরিশোধ করা যাবে না।"
+                        'paid_amount': f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {curr_cash_bal:,.2f}, গাড়ি ভাড়া ও লেবার বাবদ অতিরিক্ত নগদ পরিশোধ করতে চাচ্ছেন: ৳ {net_cash_needed:,.2f})। ক্যাশে পর্যাপ্ত ব্যালেন্স না থাকলে গাড়ি ভাড়া/লেবার নগদ পরিশোধ করা যাবে না।"
                     })
             else:
-                # Cash & Bank Transfer: Check Cash balance for total cash outflow (goods paid + shipping + labor)
                 total_cash_needed = paid_amt + extra_cash_expenses
-                if total_cash_needed > 0 and total_cash_needed > cash_bal:
+                net_cash_needed = total_cash_needed - old_cash_out
+                if net_cash_needed > Decimal('0.00') and net_cash_needed > curr_cash_bal:
                     breakdown = f"পণ্য বাবদ: ৳ {paid_amt:,.2f}"
                     if ship_paid > 0:
                         breakdown += f" + গাড়ি ভাড়া: ৳ {ship_paid:,.2f}"
                     if lab_paid > 0:
                         breakdown += f" + লেবার খরচ: ৳ {lab_paid:,.2f}"
                     raise serializers.ValidationError({
-                        'paid_amount': f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {cash_bal:,.2f}, মোট নগদ পরিশোধ করতে চাচ্ছেন: ৳ {total_cash_needed:,.2f} [{breakdown}])। ক্যাশে পর্যাপ্ত ব্যালেন্স না থাকলে নগদ প্রদান বা গাড়ি ভাড়া/লেবার পরিশোধ করা যাবে না।"
+                        'paid_amount': f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {curr_cash_bal:,.2f}, অতিরিক্ত নগদ পরিশোধ করতে চাচ্ছেন: ৳ {net_cash_needed:,.2f} [{breakdown}])। ক্যাশে পর্যাপ্ত ব্যালেন্স না থাকলে নগদ প্রদান বা গাড়ি ভাড়া/লেবার পরিশোধ করা যাবে না।"
                     })
 
         return attrs
@@ -780,13 +1269,17 @@ class TransactionSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         import json
         items_data = validated_data.pop('items', None)
-        old_party = Party.objects.filter(id=instance.party_id).first() if instance.party_id else None
-        old_type = instance.transaction_type
-        old_total = Decimal(str(instance.total_amount or 0))
-        old_due = Decimal(str(instance.due_amount or 0))
-        old_paid = Decimal(str(instance.paid_amount or 0))
+        before_snap = _snapshot_transaction(instance)
+        old_party_id = instance.party_id
+        old_party = Party.objects.filter(id=old_party_id).first() if old_party_id else None
+        old_notes = instance.notes or ''
 
         affected_product_ids = set(instance.items.exclude(product__isnull=True).values_list('product_id', flat=True))
+        for unlinked_it in instance.items.filter(product__isnull=True):
+            if unlinked_it.product_name:
+                matched_old_p = Product.objects.filter(name__iexact=unlinked_it.product_name.strip()).first()
+                if matched_old_p:
+                    affected_product_ids.add(matched_old_p.id)
 
         old_is_active = instance.status not in ['pending', 'draft', 'cancelled', 'rejected']
 
@@ -794,14 +1287,90 @@ class TransactionSerializer(serializers.ModelSerializer):
         if items_data is not None:
             instance.items.all().delete()
 
-        # 3. Update instance attributes
+        # 2. Update instance attributes
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
+
+        # 2b. Sync party_name, party_phone, and customer_site whenever party is present or changed
+        if instance.party_id:
+            curr_party = instance.party or Party.objects.filter(id=instance.party_id).first()
+            if curr_party:
+                if instance.party_id != old_party_id or 'party_name' not in validated_data or not instance.party_name:
+                    instance.party_name = curr_party.name
+                if instance.party_id != old_party_id or 'party_phone' not in validated_data or not instance.party_phone:
+                    instance.party_phone = curr_party.phone
+
+                # Prevent stale customer_site belonging to a different customer
+                if instance.customer_site_id and instance.customer_site and instance.customer_site.customer_id != curr_party.id:
+                    if instance.site_name and instance.site_name.strip():
+                        new_site, _ = CustomerSite.objects.get_or_create(
+                            customer=curr_party,
+                            name=instance.site_name.strip(),
+                            defaults={
+                                'address': instance.site_address or instance.site_name.strip(),
+                                'contact_phone': instance.site_contact or '',
+                            },
+                        )
+                        instance.customer_site = new_site
+                    else:
+                        instance.customer_site = None
+
+        # 2c. Sync notes metadata (party info, accurate historical previousBalance, and drawer Expense sync)
+        if instance.notes and instance.notes.strip().startswith('{'):
+            try:
+                note_lines = instance.notes.split('\n')
+                meta_obj = json.loads(note_lines[0])
+                if isinstance(meta_obj, dict):
+                    meta_dirty = False
+                    if instance.party_id:
+                        curr_p = instance.party or Party.objects.filter(id=instance.party_id).first()
+                        if curr_p:
+                            if 'partyId' in meta_obj and str(meta_obj.get('partyId')) != str(curr_p.id):
+                                meta_obj['partyId'] = str(curr_p.id)
+                                meta_dirty = True
+                            if 'partyName' in meta_obj and meta_obj.get('partyName') != curr_p.name:
+                                meta_obj['partyName'] = curr_p.name
+                                meta_dirty = True
+                            if 'partyPhone' in meta_obj and meta_obj.get('partyPhone') != (curr_p.phone or ''):
+                                meta_obj['partyPhone'] = curr_p.phone or ''
+                                meta_dirty = True
+                            if 'partyAddress' in meta_obj and meta_obj.get('partyAddress') != (curr_p.address or ''):
+                                meta_obj['partyAddress'] = curr_p.address or ''
+                                meta_dirty = True
+                            if 'businessName' in meta_obj and meta_obj.get('businessName') != (curr_p.business_name or curr_p.name):
+                                meta_obj['businessName'] = curr_p.business_name or curr_p.name
+                                meta_dirty = True
+
+                            # Always compute exact historical previous balance prior to this invoice's timestamp
+                            # when full invoice edit occurs (items_data provided or party changed)
+                            if items_data is not None or instance.party_id != old_party_id or instance.transaction_type in ['payment_in', 'payment_out']:
+                                hist_bal = calculate_historical_party_balance_before_tx(curr_p, instance)
+                                hist_bal_float = round(float(hist_bal), 2)
+                                if instance.transaction_type == 'purchase':
+                                    if meta_obj.get('previousSupplierDue') != hist_bal_float:
+                                        meta_obj['previousSupplierDue'] = hist_bal_float
+                                        meta_dirty = True
+                                elif instance.transaction_type in ['sale', 'payment_in', 'payment_out']:
+                                    if meta_obj.get('previousBalance') != hist_bal_float:
+                                        meta_obj['previousBalance'] = hist_bal_float
+                                        meta_dirty = True
+
+                    # Auto-sync paid drawer Expense & payment_out records when invoice charges are edited
+                    if items_data is not None or instance.party_id != old_party_id:
+                        if sync_linked_drawer_records_on_invoice_edit(instance, meta_obj):
+                            meta_dirty = True
+
+                    if meta_dirty:
+                        note_lines[0] = json.dumps(meta_obj, ensure_ascii=False)
+                        instance.notes = '\n'.join(note_lines)
+            except Exception:
+                pass
+
         instance.save()
 
         new_is_active = instance.status not in ['pending', 'draft', 'cancelled', 'rejected']
 
-        # 4. If items are provided, create new items
+        # 3. If items are provided, create new items
         if items_data is not None:
             for item_data in items_data:
                 sell_price_input = item_data.pop('sell_price', None)
@@ -822,13 +1391,13 @@ class TransactionSerializer(serializers.ModelSerializer):
                         t_item.product = prod
                         t_item.save(update_fields=['product'])
 
-                if prod and new_is_active:
+                if prod and (old_is_active or new_is_active):
                     affected_product_ids.add(prod.id)
-                    if instance.transaction_type == 'purchase' and sell_price_input is not None and float(sell_price_input) > 0:
+                    if new_is_active and instance.transaction_type == 'purchase' and sell_price_input is not None and float(sell_price_input) > 0:
                         prod.sell_price = round(float(sell_price_input), 2)
                         prod.save(update_fields=['sell_price'])
 
-        # 4b. When transitioning from unapproved (pending/draft) to active (approved),
+        # 4. When transitioning from unapproved (pending/draft) to active (approved),
         # ensure any unlinked items now create/find products and get added to affected_product_ids
         if not old_is_active and new_is_active:
             for it in instance.items.all():
@@ -847,7 +1416,7 @@ class TransactionSerializer(serializers.ModelSerializer):
                 if p:
                     affected_product_ids.add(p.id)
 
-        # 5. Recalculate party balances for old and new party if either state was/is active
+        # 5. Recalculate party balances for old and new party + BOTH old and new engineers
         if old_is_active or new_is_active:
             if old_party:
                 recalculate_party_balances(old_party)
@@ -856,24 +1425,34 @@ class TransactionSerializer(serializers.ModelSerializer):
                 if new_party:
                     recalculate_party_balances(new_party)
 
-            # Trigger engineer balance recalculation for affected engineers
-            for n_source in [instance.notes]:
+            # Trigger engineer balance recalculation for BOTH previous and new engineers
+            affected_engineer_ids = set()
+            for n_source in [old_notes, instance.notes]:
                 if n_source and n_source.strip().startswith('{'):
                     try:
-                        import json
                         meta_val = json.loads(n_source.split('\n')[0])
                         eng_id_val = meta_val.get('engineerId') or meta_val.get('selectedEngineerId')
-                        if eng_id_val:
-                            eng_obj = Party.objects.filter(id=int(eng_id_val), party_type='engineer').first()
-                            if eng_obj:
-                                recalculate_party_balances(eng_obj)
+                        if eng_id_val and str(eng_id_val).isdigit():
+                            affected_engineer_ids.add(int(eng_id_val))
                     except Exception:
                         pass
+            for eid in affected_engineer_ids:
+                eng_obj = Party.objects.filter(id=eid, party_type='engineer').first()
+                if eng_obj:
+                    recalculate_party_balances(eng_obj)
 
-        # 6. Chronologically recalculate stock & weighted cost for all affected products only if active
+        # 6. Chronologically recalculate stock & weighted cost for all affected products
         if old_is_active or new_is_active:
             for pid in affected_product_ids:
                 recalculate_product_stock_and_cost(pid)
+
+        # 7. Record detailed Edit Log (who, when, why, and field/item diffs)
+        req = self.context.get('request') if hasattr(self, 'context') and isinstance(self.context, dict) else None
+        req_user = getattr(req, 'user', None) if req else None
+        explicit_reason = ''
+        if hasattr(self, 'initial_data') and isinstance(self.initial_data, dict):
+            explicit_reason = self.initial_data.get('edit_reason', '') or ''
+        _record_invoice_edit_log(instance, before_snap, request_user=req_user, explicit_reason=explicit_reason)
 
         return instance
 

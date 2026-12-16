@@ -16,8 +16,8 @@ class RoleBasedAccessPermission(permissions.BasePermission):
     1. 'developer': Full unrestricted access (GET, POST, PUT, PATCH, DELETE) across all resources including invoice edit/delete.
     2. 'admin':
        - Full access across all modules (parties, products, expenses, banks, hawlats, settings, users, etc.).
-       - Can create new transactions/invoices (POST) and view them (GET).
-       - STRICTLY FORBIDDEN from editing (PUT/PATCH) or deleting (DELETE) transactions/invoices.
+       - Can create (POST), view (GET), and edit (PUT/PATCH) transactions/invoices.
+       - STRICTLY FORBIDDEN from deleting (DELETE) transactions/invoices.
     3. 'viewer':
        - Read-only access (SAFE_METHODS: GET, HEAD, OPTIONS) on all resources.
        - CANNOT create (POST), edit (PUT/PATCH), or delete (DELETE) anything (View Only).
@@ -50,21 +50,11 @@ class RoleBasedAccessPermission(permissions.BasePermission):
             is_transaction = 'transaction' in str(view_name).lower() or getattr(view, 'is_transaction_view', False)
 
             if is_transaction:
-                # Admin can view (GET) and create (POST) invoices / transactions
-                if request.method in permissions.SAFE_METHODS or request.method == 'POST':
-                    return True
-
                 # Admin CANNOT delete any invoice or transaction (Developer only)
                 if request.method == 'DELETE':
                     raise PermissionDenied('ইনভয়েস বা লেনদেন মুছে ফেলার (Delete) অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
 
-                # For PUT / PATCH:
-                # Admin CANNOT edit core invoice fields (items, total_amount, subtotal, party, party_id, transaction_type, discount).
-                # Admin CAN update notes (settling labor/loading charges, delivery remarks) and status.
-                forbidden_edit_fields = {'items', 'total_amount', 'subtotal', 'party', 'party_id', 'transaction_type', 'discount'}
-                if isinstance(request.data, dict) and any(k in request.data for k in forbidden_edit_fields):
-                    raise PermissionDenied('ইনভয়েস বা লেনদেনের পণ্য তালিকা, মোট টাকা বা খরিদ্দার সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
-
+                # Admin CAN view (GET), create (POST), and edit (PUT/PATCH) invoices / transactions
                 return True
 
             # For all other resources, Admin has full access
@@ -91,18 +81,8 @@ class RoleBasedAccessPermission(permissions.BasePermission):
             is_transaction = 'transaction' in str(view_name).lower() or getattr(view, 'is_transaction_view', False)
 
             if is_transaction:
-                action = getattr(view, 'action', '')
-                if request.method in permissions.SAFE_METHODS:
-                    return True
-                if action == 'approve' and request.method == 'POST':
-                    return True
                 if request.method == 'DELETE':
                     raise PermissionDenied('ইনভয়েস বা লেনদেন মুছে ফেলার (Delete) অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
-
-                forbidden_edit_fields = {'items', 'total_amount', 'subtotal', 'party', 'party_id', 'transaction_type', 'discount'}
-                if isinstance(request.data, dict) and any(k in request.data for k in forbidden_edit_fields):
-                    raise PermissionDenied('ইনভয়েস বা লেনদেনের পণ্য তালিকা, মোট টাকা বা খরিদ্দার সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
-
                 return True
 
             return True
