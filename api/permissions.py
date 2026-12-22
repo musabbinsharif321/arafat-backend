@@ -30,7 +30,7 @@ class RoleBasedAccessPermission(permissions.BasePermission):
             return True
 
         if not request.user or not request.user.is_authenticated:
-            return True
+            return False
 
         role = get_user_role(request.user)
 
@@ -64,7 +64,7 @@ class RoleBasedAccessPermission(permissions.BasePermission):
 
     def has_object_permission(self, request, view, obj):
         if not request.user or not request.user.is_authenticated:
-            return True
+            return False
 
         role = get_user_role(request.user)
 
