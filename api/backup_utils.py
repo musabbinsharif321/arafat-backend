@@ -288,12 +288,80 @@ def prune_old_gdrive_backups(folder_id=None, retention_days=30):
     except Exception as e:
         logger.warning(f"Error while cleaning up old backups: {e}")
 
+def send_backup_notification_email(result: dict, file_size_kb: float = 0.0):
+    """Send backup success or failure notification email via Brevo API."""
+    api_key = os.environ.get("BREVO_API_KEY", "").strip()
+    notify_to = os.environ.get("BACKUP_NOTIFY_EMAIL", "").strip()
+    sender_email = os.environ.get("BREVO_SENDER_EMAIL", "").strip() or notify_to
+    sender_name = os.environ.get("BREVO_SENDER_NAME", "Hasanah Tech Solutions").strip()
+    project_label = os.environ.get("BACKUP_PROJECT_LABEL", "Dokan ERP").strip()
+
+    if not api_key or not notify_to or not sender_email:
+        logger.info("Brevo email notification skipped (missing BREVO_API_KEY or BACKUP_NOTIFY_EMAIL).")
+        return
+
+    import pytz
+    import requests
+
+    dhaka_now = datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %I:%M:%S %p (Asia/Dhaka)")
+    is_success = result.get("status") == "success"
+
+    if is_success:
+        subject = f"[SUCCESS] {project_label} - Google Drive Backup"
+        fname = result.get("file_name", "")
+        link = result.get("link") or ""
+        gdrive_id = result.get("gdrive_id") or ""
+        html_content = (
+            f"<h2>Google Drive Backup Successful</h2>"
+            f"<p><b>Project:</b> {project_label}</p>"
+            f"<p><b>Time:</b> {dhaka_now}</p>"
+            f"<p><b>File Name:</b> {fname}</p>"
+            f"<p><b>Compressed Size:</b> {file_size_kb:.2f} KB</p>"
+            f"<p><b>Google Drive File ID:</b> {gdrive_id}</p>"
+            + (f"<p><b>Drive Link:</b> <a href='{link}'>{link}</a></p>" if link else "")
+        )
+    else:
+        subject = f"[FAILED] {project_label} - Google Drive Backup Error"
+        err_msg = result.get("error", "Unknown error")
+        html_content = (
+            f"<h2 style='color:#dc2626;'>Google Drive Backup Failed</h2>"
+            f"<p><b>Project:</b> {project_label}</p>"
+            f"<p><b>Time:</b> {dhaka_now}</p>"
+            f"<p><b>Error Details:</b></p>"
+            f"<pre style='background:#f8fafc;padding:12px;border:1px solid #e2e8f0;'>{err_msg}</pre>"
+        )
+
+    try:
+        resp = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={
+                "api-key": api_key,
+                "content-type": "application/json",
+                "accept": "application/json",
+            },
+            json={
+                "sender": {"name": sender_name, "email": sender_email},
+                "to": [{"email": notify_to}],
+                "subject": subject,
+                "htmlContent": html_content,
+            },
+            timeout=15,
+        )
+        if 200 <= resp.status_code < 300:
+            logger.info(f"Backup notification email sent to {notify_to} ({subject}).")
+        else:
+            logger.warning(f"Brevo email notification returned {resp.status_code}: {resp.text}")
+    except Exception as mail_err:
+        logger.warning(f"Failed to send backup notification email: {mail_err}")
+
+
 def perform_full_backup_to_gdrive():
     """Coordinates taking the backup, uploading to Google Drive, and removing local temp file"""
     logger.info("=== STARTING DOKAN AUTOMATED BACKUP PROCEDURE ===")
     backup_path = None
     try:
         backup_path, backup_filename = generate_database_backup()
+        file_size_kb = os.path.getsize(backup_path) / 1024.0 if backup_path and os.path.exists(backup_path) else 0.0
         file_info = upload_to_gdrive(backup_path, filename=backup_filename)
         
         # Cleanup old backups from Google Drive (keep last 30 days by default)
@@ -301,18 +369,22 @@ def perform_full_backup_to_gdrive():
         prune_old_gdrive_backups(retention_days=retention_days)
 
         logger.info(f"=== BACKUP FINISHED SUCCESSFULLY: {backup_filename} ===")
-        return {
+        res = {
             "status": "success",
             "file_name": backup_filename,
             "gdrive_id": file_info.get("id"),
             "link": file_info.get("webViewLink")
         }
+        send_backup_notification_email(res, file_size_kb=file_size_kb)
+        return res
     except Exception as e:
         logger.error(f"Backup failed with error: {e}", exc_info=True)
-        return {
+        res = {
             "status": "error",
             "error": str(e)
         }
+        send_backup_notification_email(res)
+        return res
     finally:
         # Remove temporary file on local disk to save container space
         if backup_path and os.path.exists(backup_path):

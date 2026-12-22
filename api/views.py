@@ -1,5 +1,7 @@
 import ipaddress
-import ipaddress
+import json
+from django.http import HttpResponse
+from django.db.models.functions import TruncDate
 from rest_framework import viewsets, status, permissions
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -14,6 +16,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from .permissions import RoleBasedAccessPermission, IsAdminUserOnly, get_user_role
+from .live_speed import get_or_compute_live_json
 from .models import (
     ShopSettings,
     Party,
@@ -82,6 +85,262 @@ class PartyViewSet(viewsets.ModelViewSet):
             )
 
         return qs
+
+    def list(self, request, *args, **kwargs):
+        cache_key = f"parties::{request.GET.urlencode()}"
+        is_paginated = request.query_params.get('paginated') == 'true'
+        is_light = request.query_params.get('light') == 'true'
+
+        def _build():
+            bn_to_en = str.maketrans('০১২৩৪৫৬৭৮৯', '0123456789')
+
+            def norm_digits(s):
+                return str(s or '').translate(bn_to_en)
+
+            def norm_phone(s):
+                return ''.join(ch for ch in norm_digits(s).lower() if ch not in ' -+()')
+
+            party_type_param = request.query_params.get('party_type')
+
+            if is_light:
+                qs_light = self.filter_queryset(self.get_queryset()).prefetch_related(None)
+                rows = list(qs_light.values(
+                    'id', 'party_type', 'name', 'business_name', 'customer_type', 'supply_type',
+                    'phone', 'alt_phone', 'address', 'opening_balance', 'credit_limit',
+                    'credit_days', 'discount_percent', 'total_due', 'advance_balance',
+                    'total_purchases', 'total_sales', 'note'
+                ))
+                for r in rows:
+                    r['opening_balance'] = float(r['opening_balance'] or 0)
+                    r['credit_limit'] = float(r['credit_limit'] or 0)
+                    r['discount_percent'] = float(r['discount_percent'] or 0)
+                    r['total_due'] = float(r['total_due'] or 0)
+                    r['advance_balance'] = float(r['advance_balance'] or 0)
+                    r['total_purchases'] = float(r['total_purchases'] or 0)
+                    r['total_sales'] = float(r['total_sales'] or 0)
+                    r['sites'] = []
+                return json.dumps(rows, ensure_ascii=False).encode('utf-8')
+
+            if not is_paginated:
+                resp = super(PartyViewSet, self).list(request, *args, **kwargs)
+                return json.dumps(resp.data, ensure_ascii=False, default=lambda o: float(o) if isinstance(o, Decimal) else str(o)).encode('utf-8')
+
+            # Base queryset filtered only by party_type (search is applied below with full Bengali/phone normalization)
+            base_qs = Party.objects.order_by('-created_at')
+            if party_type_param == 'customer':
+                base_qs = base_qs.filter(Q(party_type='customer') | Q(party_type='both'))
+            elif party_type_param == 'supplier':
+                base_qs = base_qs.filter(Q(party_type='supplier') | Q(party_type='both'))
+            elif party_type_param == 'engineer':
+                base_qs = base_qs.filter(party_type='engineer')
+
+            all_rows = list(base_qs.values(
+                'id', 'party_type', 'name', 'business_name', 'customer_type', 'supply_type',
+                'phone', 'alt_phone', 'email', 'country', 'division', 'district', 'thana',
+                'address', 'postcode', 'id_type', 'nid', 'tin_number',
+                'opening_balance', 'credit_limit', 'credit_days', 'discount_percent',
+                'total_due', 'advance_balance', 'total_purchases', 'total_sales',
+                'joined_date', 'note', 'photo_url', 'created_at', 'updated_at'
+            ))
+
+            # If engineer tab, compute exact live commission due server-side so browser never downloads 2,855 transactions
+            if party_type_param == 'engineer' and all_rows:
+                eng_txs = list(
+                    Transaction.objects.exclude(notes__contains='isHistoricalLedger').values(
+                        'party_id', 'transaction_type', 'status', 'paid_amount', 'total_amount', 'notes'
+                    )
+                )
+                parsed_sales = []
+                payments_by_party = {}
+                for t in eng_txs:
+                    tt = t['transaction_type']
+                    pid = t['party_id']
+                    if pid and tt in ('payment_out', 'payment_in', 'payment', 'expense'):
+                        payments_by_party[pid] = payments_by_party.get(pid, 0.0) + float(t['paid_amount'] or t['total_amount'] or 0)
+                    if (tt == 'sale' or not tt) and t['status'] not in ('pending', 'draft', 'cancelled', 'rejected'):
+                        meta = {}
+                        ns = t['notes'] or ''
+                        if ns.strip().startswith('{'):
+                            try:
+                                meta = json.loads(ns.split('\n')[0])
+                            except Exception:
+                                meta = {}
+                        parsed_sales.append((pid, meta))
+
+                for r in all_rows:
+                    pid_str = str(r['id'])
+                    pname_low = (r['name'] or '').strip().lower()
+                    tot_comm = 0.0
+                    for s_pid, meta in parsed_sales:
+                        m_id = str(meta.get('engineerId') or '') == pid_str
+                        m_name = bool(meta.get('engineerName') and pname_low and str(meta.get('engineerName')).strip().lower() == pname_low)
+                        m_direct = str(s_pid or '') == pid_str
+                        if m_id or m_name or m_direct:
+                            comm = float(meta.get('engineerTotalCommission') or 0)
+                            if comm <= 0:
+                                comm = float(meta.get('engineerRodKg') or 0) * float(meta.get('engineerRodRate') or 0) + float(meta.get('engineerCementBags') or 0) * float(meta.get('engineerCementRate') or 0)
+                            tot_comm += comm
+                    tot_paid = payments_by_party.get(r['id'], 0.0)
+                    r['total_due'] = max(0.0, float(r['opening_balance'] or 0) + tot_comm - tot_paid)
+                    r['advance_balance'] = 0.0
+
+            total_count = len(all_rows)
+            overall_due = sum(float(r['total_due'] or 0) for r in all_rows)
+            overall_advance = sum(float(r['advance_balance'] or 0) for r in all_rows)
+
+            q_raw = (request.query_params.get('q') or request.query_params.get('search') or '').strip()
+            q_low = q_raw.lower()
+            q_norm = norm_phone(q_raw)
+            filter_type = (request.query_params.get('filter_type') or 'সব').strip()
+            filter_due = (request.query_params.get('filter_due') or 'সব').strip()
+            start_date = (request.query_params.get('start_date') or '').strip()
+            end_date = (request.query_params.get('end_date') or '').strip()
+            min_due_str = norm_digits(request.query_params.get('min_due') or '').strip()
+            max_due_str = norm_digits(request.query_params.get('max_due') or '').strip()
+            division_param = (request.query_params.get('division') or 'সব').strip()
+
+            min_due_val = float(min_due_str) if min_due_str else None
+            max_due_val = float(max_due_str) if max_due_str else None
+            default_ctype = 'খুচরা গ্রাহক' if party_type_param == 'customer' else 'রড'
+
+            filtered_rows = []
+            for r in all_rows:
+                if q_raw:
+                    p_name = (r['name'] or '').lower()
+                    p_biz = (r['business_name'] or '').lower()
+                    p_addr = (r['address'] or '').lower()
+                    p_email = (r['email'] or '').lower()
+                    p_phone = r['phone'] or ''
+                    p_alt = r['alt_phone'] or ''
+                    matched = (
+                        q_low in p_name
+                        or q_low in p_biz
+                        or q_low in p_addr
+                        or (q_norm and (q_norm in norm_phone(p_phone) or q_norm in norm_phone(p_alt)))
+                        or q_raw in p_phone
+                        or q_low in p_email
+                    )
+                    if not matched:
+                        continue
+
+                if filter_type and filter_type != 'সব':
+                    c_type = r['customer_type'] or default_ctype
+                    if c_type != filter_type:
+                        continue
+
+                due_v = float(r['total_due'] or 0)
+                if filter_due == 'বকেয়া আছে' and due_v <= 0:
+                    continue
+                elif filter_due not in ('সব', 'বকেয়া আছে', '') and due_v > 0:
+                    continue
+
+                jd_str = r['joined_date'].isoformat() if r['joined_date'] else ''
+                if start_date and jd_str < start_date:
+                    continue
+                if end_date and jd_str > end_date:
+                    continue
+
+                if min_due_val is not None and due_v < min_due_val:
+                    continue
+                if max_due_val is not None and due_v > max_due_val:
+                    continue
+
+                if division_param and division_param != 'সব' and (r['division'] or 'ঢাকা') != division_param:
+                    continue
+
+                filtered_rows.append(r)
+
+            filtered_count = len(filtered_rows)
+            try:
+                page = max(1, int(request.query_params.get('page') or 1))
+            except Exception:
+                page = 1
+            try:
+                page_size = max(1, min(500, int(request.query_params.get('page_size') or 10)))
+            except Exception:
+                page_size = 10
+
+            total_pages = max(1, (filtered_count + page_size - 1) // page_size)
+            if page > total_pages:
+                page = total_pages
+            start_idx = (page - 1) * page_size
+            page_rows = filtered_rows[start_idx : start_idx + page_size]
+
+            page_ids = [r['id'] for r in page_rows]
+            sites_by_party = {}
+            if page_ids:
+                local_tz = timezone.get_current_timezone()
+                for s in CustomerSite.objects.filter(customer_id__in=page_ids).order_by('-created_at').values(
+                    'id', 'customer_id', 'customer__name', 'name', 'address', 'contact_person', 'contact_phone', 'created_at', 'updated_at'
+                ):
+                    ca = s['created_at']
+                    ua = s['updated_at']
+                    sites_by_party.setdefault(s['customer_id'], []).append({
+                        'id': s['id'],
+                        'customer_name': s['customer__name'],
+                        'name': s['name'],
+                        'address': s['address'],
+                        'contact_person': s['contact_person'],
+                        'contact_phone': s['contact_phone'],
+                        'created_at': ca.astimezone(local_tz).isoformat() if (ca and timezone.is_aware(ca)) else (ca.isoformat() if ca else None),
+                        'updated_at': ua.astimezone(local_tz).isoformat() if (ua and timezone.is_aware(ua)) else (ua.isoformat() if ua else None),
+                        'customer': s['customer_id'],
+                    })
+
+            local_tz = timezone.get_current_timezone()
+            results = []
+            for r in page_rows:
+                ca = r['created_at']
+                ua = r['updated_at']
+                jd = r['joined_date']
+                results.append({
+                    'id': r['id'],
+                    'sites': sites_by_party.get(r['id'], []),
+                    'party_type': r['party_type'],
+                    'name': r['name'],
+                    'business_name': r['business_name'],
+                    'customer_type': r['customer_type'],
+                    'supply_type': r['supply_type'],
+                    'phone': r['phone'],
+                    'alt_phone': r['alt_phone'],
+                    'email': r['email'],
+                    'country': r['country'],
+                    'division': r['division'],
+                    'district': r['district'],
+                    'thana': r['thana'],
+                    'address': r['address'],
+                    'postcode': r['postcode'],
+                    'id_type': r['id_type'],
+                    'nid': r['nid'],
+                    'tin_number': r['tin_number'],
+                    'opening_balance': float(r['opening_balance'] or 0),
+                    'credit_limit': float(r['credit_limit'] or 0),
+                    'credit_days': r['credit_days'],
+                    'discount_percent': float(r['discount_percent'] or 0),
+                    'total_due': float(r['total_due'] or 0),
+                    'advance_balance': float(r['advance_balance'] or 0),
+                    'total_purchases': float(r['total_purchases'] or 0),
+                    'total_sales': float(r['total_sales'] or 0),
+                    'joined_date': jd.isoformat() if jd else None,
+                    'note': r['note'],
+                    'photo_url': r['photo_url'],
+                    'created_at': ca.astimezone(local_tz).isoformat() if (ca and timezone.is_aware(ca)) else (ca.isoformat() if ca else None),
+                    'updated_at': ua.astimezone(local_tz).isoformat() if (ua and timezone.is_aware(ua)) else (ua.isoformat() if ua else None),
+                })
+
+            payload = {
+                'results': results,
+                'page': page,
+                'pageSize': page_size,
+                'totalPages': total_pages,
+                'filteredCount': filtered_count,
+                'totalCount': total_count,
+                'totalDue': round(overall_due, 2),
+                'totalAdvance': round(overall_advance, 2),
+            }
+            return json.dumps(payload, ensure_ascii=False).encode('utf-8')
+
+        return HttpResponse(get_or_compute_live_json(cache_key, _build), content_type='application/json')
 
     def perform_create(self, serializer):
         from .serializers import recalculate_party_balances
@@ -728,6 +987,15 @@ class ProductViewSet(viewsets.ModelViewSet):
 
         return apply_product_custom_ordering(qs)
 
+    def list(self, request, *args, **kwargs):
+        cache_key = f"products::{request.GET.urlencode()}"
+
+        def _build():
+            resp = super(ProductViewSet, self).list(request, *args, **kwargs)
+            return json.dumps(resp.data, ensure_ascii=False, default=lambda o: float(o) if isinstance(o, Decimal) else str(o)).encode('utf-8')
+
+        return HttpResponse(get_or_compute_live_json(cache_key, _build), content_type='application/json')
+
     @action(detail=False, methods=['get'], url_path='cost_logs')
     def cost_logs(self, request):
         product_id = request.query_params.get('product_id')
@@ -877,6 +1145,392 @@ class TransactionViewSet(viewsets.ModelViewSet):
 
         return qs
 
+    def list(self, request, *args, **kwargs):
+        cache_key = f"tx::{request.GET.urlencode()}"
+        for_shell = request.query_params.get('for_shell') == 'true'
+        dashboard_window = request.query_params.get('dashboard_window') == 'true'
+        is_paginated = request.query_params.get('paginated') == 'true'
+        invoices_only = request.query_params.get('invoices_only') == 'true'
+
+        def _build():
+            bn_to_en = str.maketrans('০১২৩৪৫৬৭৮৯', '0123456789')
+            local_tz = timezone.get_current_timezone()
+
+            qs = self.filter_queryset(self.get_queryset()).select_related(None).prefetch_related(None)
+
+            if dashboard_window:
+                today_local = timezone.localdate(timezone.now())
+                cutoff_date = min(today_local.replace(day=1), today_local - timedelta(days=7)) - timedelta(days=1)
+                recent_sale_ids = list(
+                    qs.filter(transaction_type='sale')
+                    .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                    .values_list('id', flat=True)[:10]
+                )
+                qs = qs.filter(Q(created_at__date__gte=cutoff_date) | Q(id__in=recent_sale_ids))
+
+            tx_rows = list(qs.values(
+                'id', 'invoice_no', 'subtotal', 'discount', 'tax',
+                'total_amount', 'paid_amount', 'due_amount',
+                'party_name', 'party_phone', 'site_name', 'site_address', 'site_contact',
+                'transaction_type', 'status', 'payment_method',
+                'cheque_number', 'cheque_bank', 'cheque_due_date', 'cheque_status',
+                'notes', 'created_at', 'updated_at',
+                'party_id', 'customer_site_id', 'bank_account_id'
+            ))
+
+            if is_paginated:
+                # Server-side paginated mode (e.g. /invoices): returns ONLY the 10-50 rows for current page + exact global summary cards
+                base_rows = []
+                parsed_metas = {}
+                for r in tx_rows:
+                    meta = {}
+                    ns = r['notes'] or ''
+                    if ns.strip().startswith('{'):
+                        try:
+                            meta = json.loads(ns.split('\n', 1)[0])
+                        except Exception:
+                            meta = {}
+                    if invoices_only and meta.get('isOrder') is True and not meta.get('invoiced'):
+                        continue
+                    parsed_metas[r['id']] = meta
+                    base_rows.append(r)
+
+                total_count = len(base_rows)
+                overall_sales = sum(float(r['total_amount'] or 0) for r in base_rows)
+                overall_paid = sum(float(r['paid_amount'] or 0) for r in base_rows)
+                overall_due = sum(float(r['due_amount'] or 0) for r in base_rows)
+
+                q_raw = (request.query_params.get('q') or '').strip()
+                q_low = q_raw.lower()
+                q_en = q_raw.translate(bn_to_en).lower()
+                f_cust = (request.query_params.get('customer') or 'all').strip()
+                f_eng = (request.query_params.get('engineer') or 'all').strip()
+                s_date = (request.query_params.get('start_date') or '').strip()
+                e_date = (request.query_params.get('end_date') or '').strip()
+                f_pay_status = (request.query_params.get('payment_status') or 'all').strip()
+                f_app_status = (request.query_params.get('approval_status') or 'all').strip()
+                f_pay_method = (request.query_params.get('payment_method') or 'all').strip().lower()
+                min_bill_s = (request.query_params.get('min_bill') or '').translate(bn_to_en).strip()
+                max_bill_s = (request.query_params.get('max_bill') or '').translate(bn_to_en).strip()
+                min_due_s = (request.query_params.get('min_due') or '').translate(bn_to_en).strip()
+                max_due_s = (request.query_params.get('max_due') or '').translate(bn_to_en).strip()
+                quick_f = (request.query_params.get('quick_filter') or 'all').strip()
+
+                min_bill_v = float(min_bill_s) if min_bill_s and float(min_bill_s) > 0 else None
+                max_bill_v = float(max_bill_s) if max_bill_s and float(max_bill_s) > 0 else None
+                min_due_v = float(min_due_s) if min_due_s and float(min_due_s) > 0 else None
+                max_due_v = float(max_due_s) if max_due_s and float(max_due_s) > 0 else None
+
+                today_d = timezone.localdate(timezone.now())
+                yesterday_d = today_d - timedelta(days=1)
+                # JS date-fns isSameWeek defaults to Sunday start (weekStartsOn = 0)
+                days_since_sunday = (today_d.weekday() + 1) % 7
+                week_start_d = today_d - timedelta(days=days_since_sunday)
+
+                filtered_rows = []
+                for r in base_rows:
+                    meta = parsed_metas.get(r['id']) or {}
+                    eng_id = str(meta.get('engineerId') or meta.get('engineer_id') or '')
+                    eng_name = str(meta.get('engineerName') or meta.get('engineer_name') or '')
+
+                    if q_low:
+                        rid_s = str(r['id']).lower()
+                        inv_s = str(r['invoice_no'] or '').lower()
+                        pname_s = str(r['party_name'] or 'গ্রাহক').lower()
+                        pphone_s = str(r['party_phone'] or '').translate(bn_to_en).lower()
+                        eng_s = eng_name.lower()
+                        if not (
+                            q_low in rid_s or q_en in rid_s
+                            or q_low in inv_s or q_en in inv_s
+                            or q_low in pname_s or q_en in pname_s
+                            or q_en in pphone_s or q_raw in str(r['party_phone'] or '')
+                            or q_low in eng_s
+                        ):
+                            continue
+
+                    if f_cust != 'all':
+                        if str(r['party_id'] or '') != f_cust and (r['party_name'] or 'গ্রাহক') != f_cust:
+                            continue
+
+                    if f_eng != 'all':
+                        if eng_id != f_eng and eng_name != f_eng:
+                            continue
+
+                    ca = r['created_at']
+                    item_d = ca.astimezone(local_tz).date() if (ca and timezone.is_aware(ca)) else (ca.date() if ca else None)
+                    item_d_str = item_d.isoformat() if item_d else ''
+
+                    if s_date and item_d_str and item_d_str < s_date:
+                        continue
+                    if e_date and item_d_str and item_d_str > e_date:
+                        continue
+
+                    tot_amt = float(r['total_amount'] or 0)
+                    paid_amt = float(r['paid_amount'] or 0)
+                    due_amt = float(r['due_amount'] or 0)
+                    is_paid = due_amt <= 0
+                    is_partial = paid_amt > 0 and due_amt > 0
+                    is_unpaid = paid_amt == 0 and due_amt > 0
+
+                    if f_pay_status != 'all':
+                        if f_pay_status == 'paid' and not is_paid:
+                            continue
+                        if f_pay_status == 'partial' and not is_partial:
+                            continue
+                        if f_pay_status == 'unpaid' and not is_unpaid:
+                            continue
+
+                    if f_app_status != 'all':
+                        st_v = r['status'] or 'pending'
+                        is_pend = st_v in ('pending', 'draft', 'অপেক্ষমান')
+                        if f_app_status == 'approved' and is_pend:
+                            continue
+                        if f_app_status == 'pending' and not is_pend:
+                            continue
+
+                    if f_pay_method != 'all':
+                        pm_v = (r['payment_method'] or 'cash').lower()
+                        if f_pay_method not in pm_v:
+                            continue
+
+                    if min_bill_v is not None and tot_amt < min_bill_v:
+                        continue
+                    if max_bill_v is not None and tot_amt > max_bill_v:
+                        continue
+                    if min_due_v is not None and due_amt < min_due_v:
+                        continue
+                    if max_due_v is not None and due_amt > max_due_v:
+                        continue
+
+                    if quick_f != 'all':
+                        if quick_f == 'today' and item_d and item_d != today_d:
+                            continue
+                        if quick_f == 'yesterday' and item_d and item_d != yesterday_d:
+                            continue
+                        if quick_f == 'this_week' and item_d and not (week_start_d <= item_d <= week_start_d + timedelta(days=6)):
+                            continue
+                        if quick_f == 'this_month' and item_d and (item_d.year != today_d.year or item_d.month != today_d.month):
+                            continue
+                        if quick_f == 'unpaid' and not is_unpaid:
+                            continue
+                        if quick_f == 'partial' and not is_partial:
+                            continue
+                        if quick_f == 'paid' and not is_paid:
+                            continue
+
+                    filtered_rows.append(r)
+
+                filtered_count = len(filtered_rows)
+                try:
+                    page = max(1, int(request.query_params.get('page') or 1))
+                except Exception:
+                    page = 1
+                try:
+                    page_size = max(1, min(500, int(request.query_params.get('page_size') or 10)))
+                except Exception:
+                    page_size = 10
+
+                total_pages = max(1, (filtered_count + page_size - 1) // page_size)
+                if page > total_pages:
+                    page = total_pages
+                start_idx = (page - 1) * page_size
+                page_rows = filtered_rows[start_idx : start_idx + page_size]
+
+                page_ids = [r['id'] for r in page_rows]
+                page_items = {}
+                if page_ids:
+                    for it in TransactionItem.objects.filter(transaction_id__in=page_ids).values(
+                        'id', 'transaction_id', 'product_id', 'product_name', 'quantity', 'price', 'unit', 'total'
+                    ):
+                        page_items.setdefault(it['transaction_id'], []).append({
+                            'id': it['id'],
+                            'product': it['product_id'],
+                            'product_name': it['product_name'],
+                            'quantity': float(it['quantity']) if it['quantity'] is not None else 0.0,
+                            'price': float(it['price']) if it['price'] is not None else 0.0,
+                            'sell_price': None,
+                            'unit': it['unit'],
+                            'total': float(it['total']) if it['total'] is not None else 0.0,
+                        })
+
+                results = []
+                for r in page_rows:
+                    ca = r['created_at']
+                    ua = r['updated_at']
+                    cdd = r['cheque_due_date']
+                    results.append({
+                        'id': r['id'],
+                        'invoice_no': r['invoice_no'],
+                        'subtotal': float(r['subtotal']) if r['subtotal'] is not None else 0.0,
+                        'discount': float(r['discount']) if r['discount'] is not None else 0.0,
+                        'tax': float(r['tax']) if r['tax'] is not None else 0.0,
+                        'total_amount': float(r['total_amount']) if r['total_amount'] is not None else 0.0,
+                        'paid_amount': float(r['paid_amount']) if r['paid_amount'] is not None else 0.0,
+                        'due_amount': float(r['due_amount']) if r['due_amount'] is not None else 0.0,
+                        'items': page_items.get(r['id'], []),
+                        'party_name': r['party_name'],
+                        'party_phone': r['party_phone'],
+                        'site_name': r['site_name'],
+                        'site_address': r['site_address'],
+                        'site_contact': r['site_contact'],
+                        'transaction_type': r['transaction_type'],
+                        'status': r['status'],
+                        'payment_method': r['payment_method'],
+                        'cheque_number': r['cheque_number'],
+                        'cheque_bank': r['cheque_bank'],
+                        'cheque_due_date': cdd.isoformat() if cdd else None,
+                        'cheque_status': r['cheque_status'],
+                        'notes': r['notes'],
+                        'created_at': ca.astimezone(local_tz).isoformat() if (ca and timezone.is_aware(ca)) else (ca.isoformat() if ca else None),
+                        'updated_at': ua.astimezone(local_tz).isoformat() if (ua and timezone.is_aware(ua)) else (ua.isoformat() if ua else None),
+                        'party': r['party_id'],
+                        'customer_site': r['customer_site_id'],
+                        'bank_account': r['bank_account_id'],
+                    })
+
+                payload = {
+                    'results': results,
+                    'page': page,
+                    'pageSize': page_size,
+                    'totalPages': total_pages,
+                    'filteredCount': filtered_count,
+                    'totalCount': total_count,
+                    'totalSales': round(overall_sales, 2),
+                    'totalPaid': round(overall_paid, 2),
+                    'totalDue': round(overall_due, 2),
+                }
+                return json.dumps(payload, ensure_ascii=False).encode('utf-8')
+
+            if for_shell:
+                filtered_rows = []
+                need_items_ids = []
+                charge_keys = (
+                    'shippingCost', 'transportCost', 'shippingPaidAmount', 'salesShippingPaidAmount',
+                    'laborCost', 'laborPaidAmount',
+                    'cementLaborCost', 'cementLoadingCharge', 'cementLaborRate', 'cementLoadingPaidAmount',
+                    'rodLaborCost', 'rodLaborRate', 'rodLaborPaidAmount',
+                    'cementUnloadingCost', 'cementUnloadingRate', 'cementUnloadingPaidAmount',
+                    'rodUnloadingCost', 'rodUnloadingRate', 'rodUnloadingPaidAmount',
+                )
+                for r in tx_rows:
+                    st = (r['status'] or '').lower().strip()
+                    notes_str = r['notes'] or ''
+                    meta = {}
+                    if notes_str.strip().startswith('{'):
+                        try:
+                            meta = json.loads(notes_str.split('\n')[0])
+                        except Exception:
+                            meta = {}
+
+                    # 1. Pending sales order (needs items in drawer)
+                    if (
+                        r['transaction_type'] == 'sale'
+                        and st not in ('completed', 'invoiced', 'approved')
+                        and meta.get('invoiced') is not True
+                        and meta.get('isOrder') is not False
+                    ):
+                        filtered_rows.append(r)
+                        need_items_ids.append(r['id'])
+                        continue
+
+                    if st in ('pending', 'draft', 'cancelled', 'rejected', 'অপেক্ষমান', 'বাতিল'):
+                        continue
+
+                    # 2. Active / pending cheque
+                    if r['cheque_status'] not in ('cleared', 'bounced'):
+                        pm = (r['payment_method'] or '').lower()
+                        has_chq = (
+                            pm in ('cheque', 'check', 'split')
+                            or bool(r['cheque_number'])
+                            or bool(r['cheque_bank'])
+                            or meta.get('paymentMethodName') in ('Split', 'Cheque')
+                            or bool(meta.get('chequeNo'))
+                        )
+                        if not has_chq:
+                            try:
+                                has_chq = float(meta.get('chequePaidAmount') or 0) > 0 or float(meta.get('splitChequeAmount') or 0) > 0
+                            except Exception:
+                                has_chq = False
+                        if has_chq:
+                            filtered_rows.append(r)
+                            continue
+
+                    # 3. Purchase / Sale / Sale Return with any shipping or labor charge
+                    if r['transaction_type'] in ('purchase', 'sale', 'sale_return') and isinstance(meta, dict):
+                        has_charge = False
+                        for ck in charge_keys:
+                            v = meta.get(ck)
+                            if v:
+                                try:
+                                    if float(v) > 0:
+                                        has_charge = True
+                                        break
+                                except Exception:
+                                    pass
+                        if has_charge:
+                            filtered_rows.append(r)
+
+                tx_rows = filtered_rows
+                tx_ids = need_items_ids
+            else:
+                tx_ids = [r['id'] for r in tx_rows]
+
+            items_by_tx = {}
+            if tx_ids:
+                for it in TransactionItem.objects.filter(transaction_id__in=tx_ids).values(
+                    'id', 'transaction_id', 'product_id', 'product_name', 'quantity', 'price', 'unit', 'total'
+                ):
+                    items_by_tx.setdefault(it['transaction_id'], []).append({
+                        'id': it['id'],
+                        'product': it['product_id'],
+                        'product_name': it['product_name'],
+                        'quantity': float(it['quantity']) if it['quantity'] is not None else 0.0,
+                        'price': float(it['price']) if it['price'] is not None else 0.0,
+                        'sell_price': None,
+                        'unit': it['unit'],
+                        'total': float(it['total']) if it['total'] is not None else 0.0,
+                    })
+
+            local_tz = timezone.get_current_timezone()
+            result = []
+            for r in tx_rows:
+                ca = r['created_at']
+                ua = r['updated_at']
+                cdd = r['cheque_due_date']
+                result.append({
+                    'id': r['id'],
+                    'invoice_no': r['invoice_no'],
+                    'subtotal': float(r['subtotal']) if r['subtotal'] is not None else 0.0,
+                    'discount': float(r['discount']) if r['discount'] is not None else 0.0,
+                    'tax': float(r['tax']) if r['tax'] is not None else 0.0,
+                    'total_amount': float(r['total_amount']) if r['total_amount'] is not None else 0.0,
+                    'paid_amount': float(r['paid_amount']) if r['paid_amount'] is not None else 0.0,
+                    'due_amount': float(r['due_amount']) if r['due_amount'] is not None else 0.0,
+                    'items': items_by_tx.get(r['id'], []),
+                    'party_name': r['party_name'],
+                    'party_phone': r['party_phone'],
+                    'site_name': r['site_name'],
+                    'site_address': r['site_address'],
+                    'site_contact': r['site_contact'],
+                    'transaction_type': r['transaction_type'],
+                    'status': r['status'],
+                    'payment_method': r['payment_method'],
+                    'cheque_number': r['cheque_number'],
+                    'cheque_bank': r['cheque_bank'],
+                    'cheque_due_date': cdd.isoformat() if cdd else None,
+                    'cheque_status': r['cheque_status'],
+                    'notes': r['notes'],
+                    'created_at': ca.astimezone(local_tz).isoformat() if (ca and timezone.is_aware(ca)) else (ca.isoformat() if ca else None),
+                    'updated_at': ua.astimezone(local_tz).isoformat() if (ua and timezone.is_aware(ua)) else (ua.isoformat() if ua else None),
+                    'party': r['party_id'],
+                    'customer_site': r['customer_site_id'],
+                    'bank_account': r['bank_account_id'],
+                })
+
+            return json.dumps(result, ensure_ascii=False).encode('utf-8')
+
+        return HttpResponse(get_or_compute_live_json(cache_key, _build), content_type='application/json')
+
     def update(self, request, *args, **kwargs):
         role = get_user_role(request.user)
         if role not in ['admin', 'developer']:
@@ -1024,6 +1678,38 @@ class ExpenseViewSet(viewsets.ModelViewSet):
 
         return qs
 
+    def list(self, request, *args, **kwargs):
+        cache_key = f"expenses::{request.GET.urlencode()}"
+
+        def _build():
+            qs = self.filter_queryset(self.get_queryset())
+            rows = list(qs.values(
+                'id', 'category_id', 'category_name', 'title', 'amount',
+                'date', 'payment_method', 'bank_account_id', 'reference_no',
+                'notes', 'created_at'
+            ))
+            local_tz = timezone.get_current_timezone()
+            out = []
+            for r in rows:
+                d = r['date']
+                ca = r['created_at']
+                out.append({
+                    'id': r['id'],
+                    'amount': float(r['amount']) if r['amount'] is not None else 0.0,
+                    'category_name': r['category_name'],
+                    'title': r['title'],
+                    'date': d.isoformat() if d else None,
+                    'payment_method': r['payment_method'],
+                    'reference_no': r['reference_no'],
+                    'notes': r['notes'],
+                    'created_at': ca.astimezone(local_tz).isoformat() if (ca and timezone.is_aware(ca)) else (ca.isoformat() if ca else None),
+                    'category': r['category_id'],
+                    'bank_account': r['bank_account_id'],
+                })
+            return json.dumps(out, ensure_ascii=False).encode('utf-8')
+
+        return HttpResponse(get_or_compute_live_json(cache_key, _build), content_type='application/json')
+
     @action(detail=False, methods=['post'], url_path='bulk-import')
     def bulk_import(self, request):
         expenses_data = request.data.get('expenses', [])
@@ -1077,84 +1763,94 @@ class DashboardStatsView(APIView):
     permission_classes = [RoleBasedAccessPermission]
 
     def get(self, request):
-        now = timezone.now()
-        first_day_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        def _build():
+            now = timezone.now()
+            first_day_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
-        # Sales aggregates (excluding pending / unapproved and historical ledger import)
-        sales_qs = Transaction.objects.filter(transaction_type='sale').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).exclude(notes__contains='isHistoricalLedger')
-        total_sales = sales_qs.aggregate(total=Sum('total_amount'))['total'] or 0
-        sales_paid = sales_qs.aggregate(total=Sum('paid_amount'))['total'] or 0
-        # Customer total due should reflect actual Party accounts
-        customer_dues = Party.objects.filter(party_type='customer').aggregate(total=Sum('total_due'))['total'] or 0
-        customer_advances = Party.objects.filter(party_type='customer').aggregate(total=Sum('advance_balance'))['total'] or 0
-        total_dues = customer_dues
-        total_advances = customer_advances
-        monthly_sales = sales_qs.filter(created_at__gte=first_day_of_month).aggregate(total=Sum('total_amount'))['total'] or 0
+            # Sales aggregates (excluding pending / unapproved and historical ledger import)
+            sales_qs = Transaction.objects.filter(transaction_type='sale').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).exclude(notes__contains='isHistoricalLedger')
+            total_sales = sales_qs.aggregate(total=Sum('total_amount'))['total'] or 0
+            customer_dues = Party.objects.filter(party_type='customer').aggregate(total=Sum('total_due'))['total'] or 0
+            customer_advances = Party.objects.filter(party_type='customer').aggregate(total=Sum('advance_balance'))['total'] or 0
+            total_dues = customer_dues
+            total_advances = customer_advances
+            monthly_sales = sales_qs.filter(created_at__gte=first_day_of_month).aggregate(total=Sum('total_amount'))['total'] or 0
 
-        # Purchase aggregates (excluding pending / unapproved)
-        purchases_qs = Transaction.objects.filter(transaction_type='purchase').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
-        total_purchases = purchases_qs.aggregate(total=Sum('total_amount'))['total'] or 0
-        purchases_paid = purchases_qs.aggregate(total=Sum('paid_amount'))['total'] or 0
-        monthly_purchases = purchases_qs.filter(created_at__gte=first_day_of_month).aggregate(total=Sum('total_amount'))['total'] or 0
+            # Purchase aggregates (excluding pending / unapproved)
+            purchases_qs = Transaction.objects.filter(transaction_type='purchase').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+            total_purchases = purchases_qs.aggregate(total=Sum('total_amount'))['total'] or 0
+            monthly_purchases = purchases_qs.filter(created_at__gte=first_day_of_month).aggregate(total=Sum('total_amount'))['total'] or 0
 
-        # Expense aggregates
-        total_expenses = Expense.objects.aggregate(total=Sum('amount'))['total'] or 0
-        monthly_expenses = Expense.objects.filter(date__gte=first_day_of_month.date()).aggregate(total=Sum('amount'))['total'] or 0
+            # Expense aggregates
+            total_expenses = Expense.objects.aggregate(total=Sum('amount'))['total'] or 0
+            monthly_expenses = Expense.objects.filter(date__gte=first_day_of_month.date()).aggregate(total=Sum('amount'))['total'] or 0
 
-        # Cash & Bank Balance (Unified real calculation)
-        from .serializers import get_available_balances
-        cash_balance, bank_balance = get_available_balances()
-        total_cash = float(cash_balance)
-        total_bank = float(bank_balance)
+            # Cash & Bank Balance (Unified real calculation)
+            from .serializers import get_available_balances
+            cash_balance, bank_balance = get_available_balances()
+            total_cash = float(cash_balance)
+            total_bank = float(bank_balance)
 
-        # Inventory Low Stock
-        low_stock_count = Product.objects.filter(stock__lte=F('min_stock')).count()
-        total_products_count = Product.objects.count()
+            # Inventory Low Stock
+            low_stock_count = Product.objects.filter(stock__lte=F('min_stock')).count()
+            total_products_count = Product.objects.count()
 
-        # Last 7 Days Sales & Purchase Trend
-        weekly_data = []
-        bn_days = {0: 'সোম', 1: 'মঙ্গল', 2: 'বুধ', 3: 'বৃহস্পতি', 4: 'শুক্র', 5: 'শনি', 6: 'রবি'}
-        today = now.date()
-        for i in range(6, -1, -1):
-            day_date = today - timedelta(days=i)
-            day_name = bn_days[day_date.weekday()]
-            
-            day_sales = Transaction.objects.filter(
-                transaction_type='sale',
-                created_at__date=day_date
-            ).exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).aggregate(total=Sum('total_amount'))['total'] or 0
+            # Last 7 Days Sales & Purchase Trend (single aggregated SQL query)
+            weekly_data = []
+            bn_days = {0: 'সোম', 1: 'মঙ্গল', 2: 'বুধ', 3: 'বৃহস্পতি', 4: 'শুক্র', 5: 'শনি', 6: 'রবি'}
+            today = timezone.localdate(now)
+            start_date = today - timedelta(days=6)
+            weekly_agg = (
+                Transaction.objects.filter(
+                    transaction_type__in=['sale', 'purchase'],
+                    created_at__date__gte=start_date,
+                    created_at__date__lte=today,
+                )
+                .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                .annotate(day=TruncDate('created_at'))
+                .values('day', 'transaction_type')
+                .annotate(total=Sum('total_amount'))
+            )
+            sales_by_day = {}
+            purchases_by_day = {}
+            for row in weekly_agg:
+                if row['transaction_type'] == 'sale':
+                    sales_by_day[row['day']] = float(row['total'] or 0)
+                elif row['transaction_type'] == 'purchase':
+                    purchases_by_day[row['day']] = float(row['total'] or 0)
 
-            day_purchases = Transaction.objects.filter(
-                transaction_type='purchase',
-                created_at__date=day_date
-            ).exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).aggregate(total=Sum('total_amount'))['total'] or 0
+            for i in range(6, -1, -1):
+                day_date = today - timedelta(days=i)
+                day_name = bn_days[day_date.weekday()]
+                weekly_data.append({
+                    'name': day_name,
+                    'বিক্রয়': sales_by_day.get(day_date, 0.0),
+                    'ক্রয়': purchases_by_day.get(day_date, 0.0),
+                })
 
-            weekly_data.append({
-                'name': day_name,
-                'বিক্রয়': float(day_sales),
-                'ক্রয়': float(day_purchases)
-            })
+            # Recent Transactions
+            recent_txs = Transaction.objects.select_related('party').prefetch_related('items', 'items__product').order_by('-created_at')[:10]
+            recent_tx_serializer = TransactionSerializer(recent_txs, many=True)
 
-        # Recent Transactions
-        recent_txs = Transaction.objects.select_related('party').prefetch_related('items', 'items__product').order_by('-created_at')[:10]
-        recent_tx_serializer = TransactionSerializer(recent_txs, many=True)
+            payload = {
+                'totalSales': float(total_sales),
+                'monthlySales': float(monthly_sales),
+                'totalPurchases': float(total_purchases),
+                'monthlyPurchases': float(monthly_purchases),
+                'totalDues': float(total_dues),
+                'totalAdvances': float(total_advances),
+                'totalExpenses': float(total_expenses),
+                'monthlyExpenses': float(monthly_expenses),
+                'totalCash': total_cash,
+                'totalBank': total_bank,
+                'lowStockCount': low_stock_count,
+                'totalProductsCount': total_products_count,
+                'weeklyData': weekly_data,
+                'recentTransactions': recent_tx_serializer.data,
+            }
+            return json.dumps(payload, ensure_ascii=False, default=lambda o: float(o) if isinstance(o, Decimal) else str(o)).encode('utf-8')
 
-        return Response({
-            'totalSales': float(total_sales),
-            'monthlySales': float(monthly_sales),
-            'totalPurchases': float(total_purchases),
-            'monthlyPurchases': float(monthly_purchases),
-            'totalDues': float(total_dues),
-            'totalAdvances': float(total_advances),
-            'totalExpenses': float(total_expenses),
-            'monthlyExpenses': float(monthly_expenses),
-            'totalCash': total_cash,
-            'totalBank': total_bank,
-            'lowStockCount': low_stock_count,
-            'totalProductsCount': total_products_count,
-            'weeklyData': weekly_data,
-            'recentTransactions': recent_tx_serializer.data,
-        })
+        return HttpResponse(get_or_compute_live_json('dashboard_stats', _build), content_type='application/json')
 
 class HawlatViewSet(viewsets.ModelViewSet):
     queryset = Hawlat.objects.all().order_by('-created_at')

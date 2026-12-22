@@ -10,3 +10,5 @@ env/
 db.sqlite3
 *.log
 .DS_Store
+staticfiles/
+media/

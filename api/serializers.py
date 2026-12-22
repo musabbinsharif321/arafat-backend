@@ -400,6 +400,13 @@ def find_or_create_product_for_purchase(item_name, unit, price, brand_param=None
 
 
 def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
+    if exclude_tx_id is None and exclude_expense_id is None:
+        from .live_speed import get_or_compute_live_obj
+        return get_or_compute_live_obj('avail_balances', _compute_available_balances)
+    return _compute_available_balances(exclude_tx_id=exclude_tx_id, exclude_expense_id=exclude_expense_id)
+
+
+def _compute_available_balances(exclude_tx_id=None, exclude_expense_id=None):
     from django.db.models import Sum
     from .models import Transaction, Expense, Bank
 
@@ -425,14 +432,18 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
 
     import json
 
-    # Process all active sales and payment_in transactions
-    for t in list(sales_qs) + list(p_in_qs):
-        pm = (t.payment_method or 'cash').lower()
-        paid = Decimal(str(t.paid_amount or 0))
+    # Process all active sales and payment_in transactions using lightweight tuples
+    inflow_rows = (
+        list(sales_qs.values_list('payment_method', 'paid_amount', 'notes', 'cheque_status')) +
+        list(p_in_qs.values_list('payment_method', 'paid_amount', 'notes', 'cheque_status'))
+    )
+    for pm_raw, paid_raw, notes_raw, chq_status in inflow_rows:
+        pm = (pm_raw or 'cash').lower()
+        paid = Decimal(str(paid_raw or 0))
         meta = {}
-        if t.notes and t.notes.strip().startswith('{'):
+        if notes_raw and notes_raw.strip().startswith('{'):
             try:
-                meta = json.loads(t.notes.split('\n')[0])
+                meta = json.loads(notes_raw.split('\n')[0])
             except Exception:
                 meta = {}
 
@@ -444,11 +455,11 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
                 c_part = paid
             cash_in += c_part
             # Cheque portion ONLY enters cash balance once it is cleared/cashed
-            if t.cheque_status == 'cleared':
+            if chq_status == 'cleared':
                 cash_in += q_part
         elif pm in ['cheque', 'check']:
             # Standalone cheque: ONLY enters balance once cashed/cleared
-            if t.cheque_status == 'cleared':
+            if chq_status == 'cleared':
                 cash_in += paid
         elif pm in ['bank', 'banktobank', 'mobile_banking', 'mobile', 'bkash']:
             bank_in += paid
@@ -466,9 +477,9 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
 
     import re
 
-    for e in exp_qs:
-        title = e.title or ''
-        notes = e.notes or ''
+    for e_title, e_notes in exp_qs.values_list('title', 'notes'):
+        title = e_title or ''
+        notes = e_notes or ''
         text = f"{title} {notes}"
         
         found_invs = set()
@@ -517,13 +528,13 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
                 covered_cement_loading_invoices.add(inv)
 
     extra_purchase_cash_out = Decimal('0.00')
-    for p in purchases_qs.filter(notes__startswith='{'):
+    for p_inv_raw, p_notes in purchases_qs.filter(notes__startswith='{').values_list('invoice_no', 'notes'):
         try:
-            meta_p = json.loads(p.notes.split('\n')[0])
+            meta_p = json.loads(p_notes.split('\n')[0])
             s_payer = meta_p.get('shippingPayer', 'shop')
             l_payer = meta_p.get('laborPayer', 'shop')
             
-            p_inv = (p.invoice_no or '').strip()
+            p_inv = (p_inv_raw or '').strip()
             is_ship_covered = bool(p_inv and (p_inv in covered_shipping_invoices or p_inv.upper() in covered_shipping_invoices))
             is_labor_covered = bool(p_inv and (
                 p_inv in covered_purchase_labor_invoices or p_inv.upper() in covered_purchase_labor_invoices or
@@ -547,11 +558,14 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
     # Calculate extra sales & sale return shipping, rod labor, and cement loading paid in cash from active transactions
     # (Skip each item individually if already recorded in Expense table to prevent double-counting)
     extra_sales_cash_out = Decimal('0.00')
-    active_sales_like = list(sales_qs.filter(notes__startswith='{')) + list(sale_returns_qs.filter(notes__startswith='{'))
-    for s in active_sales_like:
+    active_sales_like = (
+        list(sales_qs.filter(notes__startswith='{').values_list('invoice_no', 'notes')) +
+        list(sale_returns_qs.filter(notes__startswith='{').values_list('invoice_no', 'notes'))
+    )
+    for s_inv_raw, s_notes in active_sales_like:
         try:
-            meta_s = json.loads(s.notes.split('\n')[0])
-            s_inv = (s.invoice_no or '').strip()
+            meta_s = json.loads(s_notes.split('\n')[0])
+            s_inv = (s_inv_raw or '').strip()
             # Cement loading
             if not s_inv or (s_inv not in covered_cement_loading_invoices and s_inv.upper() not in covered_cement_loading_invoices):
                 if not meta_s.get('isHistoricalLabor'):
