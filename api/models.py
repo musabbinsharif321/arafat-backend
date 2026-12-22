@@ -252,6 +252,8 @@ class UserProfile(models.Model):
         ('developer', 'ডেভেলপার (Developer - Full Access & Invoice Edit/Delete)'),
         ('admin', 'অ্যাডমিন (Admin - All Operations Except Invoice Edit/Delete)'),
         ('viewer', 'ভিউয়ার (Viewer - View Only)'),
+        ('customer', 'গ্রাহক (Customer Portal - Read Only)'),
+        ('engineer', 'ইঞ্জিনিয়ার (Engineer Portal - Read Only)'),
     ]
 
     user = models.OneToOneField('auth.User', on_delete=models.CASCADE, related_name='profile')
@@ -274,6 +276,10 @@ class UserProfile(models.Model):
             return '👑 অ্যাডমিন (ইনভয়েস এডিট/ডিলিট ব্যতীত সব ক্ষমতা)'
         elif self.role in ('viewer', 'staff'):
             return '👁️ ভিউয়ার (শুধুমাত্র দেখার অনুমতি)'
+        elif self.role == 'customer':
+            return '👤 গ্রাহক (কাস্টমার পোর্টাল)'
+        elif self.role == 'engineer':
+            return '👷 ইঞ্জিনিয়ার (ইঞ্জিনিয়ার পোর্টাল)'
         return self.role
 
 
@@ -312,6 +318,51 @@ class InvoiceEditLog(models.Model):
 
     def __str__(self):
         return f"{self.invoice_no} edited by {self.edited_by_name} at {self.created_at}"
+
+
+class EngineerWithdrawRequest(models.Model):
+    CHANNEL_CHOICES = [
+        ('mfs', 'মোবাইল ব্যাংকিং (MFS)'),
+        ('bank', 'ব্যাংক ট্রান্সফার (Bank)'),
+    ]
+    MFS_CHOICES = [
+        ('', 'নেই'),
+        ('bkash', 'বিকাশ (bKash)'),
+        ('nagad', 'নগদ (Nagad)'),
+        ('rocket', 'রকেট (Rocket)'),
+        ('upay', 'উপায় (Upay)'),
+    ]
+    STATUS_CHOICES = [
+        ('pending', 'অপেক্ষমাণ'),
+        ('paid', 'পরিশোধিত'),
+        ('rejected', 'বাতিল'),
+    ]
+
+    party = models.ForeignKey(Party, on_delete=models.CASCADE, related_name='withdraw_requests')
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    payout_channel = models.CharField(max_length=20, choices=CHANNEL_CHOICES, default='mfs')
+    mfs_provider = models.CharField(max_length=20, choices=MFS_CHOICES, blank=True, default='')
+    mfs_number = models.CharField(max_length=30, blank=True, default='')
+    bank_name = models.CharField(max_length=150, blank=True, default='')
+    bank_branch = models.CharField(max_length=150, blank=True, default='')
+    bank_account_name = models.CharField(max_length=150, blank=True, default='')
+    bank_account_number = models.CharField(max_length=100, blank=True, default='')
+    routing_number = models.CharField(max_length=50, blank=True, default='')
+    note = models.TextField(blank=True, default='')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
+    paid_transaction = models.ForeignKey(Transaction, on_delete=models.SET_NULL, null=True, blank=True, related_name='fulfilled_withdraw_requests')
+    admin_note = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f"{self.party.name} - {self.amount} ({self.status})"
+
+
+
 
 
 

@@ -30,7 +30,8 @@ from .models import (
     Expense,
     Hawlat,
     UserProfile,
-    InvoiceEditLog
+    InvoiceEditLog,
+    EngineerWithdrawRequest
 )
 from .serializers import (
     ShopSettingsSerializer,
@@ -351,6 +352,101 @@ class PartyViewSet(viewsets.ModelViewSet):
         from .serializers import recalculate_party_balances
         instance = serializer.save()
         recalculate_party_balances(instance)
+
+    @action(detail=True, methods=['post'], url_path='set-portal-password')
+    def set_portal_password(self, request, pk=None):
+        party = self.get_object()
+        if party.party_type != 'engineer':
+            return Response(
+                {'detail': 'বর্তমানে শুধুমাত্র ইঞ্জিনিয়ার পোর্টাল চালু রয়েছে।'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        email = (request.data.get('email') or party.email or '').strip().lower()
+        password = (request.data.get('password') or '').strip()
+
+        if not email or '@' not in email:
+            return Response(
+                {'detail': 'পোর্টাল লগইনের জন্য একটি সঠিক ইমেইল ঠিকানা দিন।'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(password) < 6:
+            return Response(
+                {'detail': 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        existing_user = User.objects.filter(email__iexact=email).first()
+        if existing_user:
+            existing_role = get_user_role(existing_user)
+            if existing_role not in ('customer', 'engineer'):
+                return Response(
+                    {'detail': 'এই ইমেইলটি ইতিমধ্যে একটি ERP অ্যাডমিন/স্টাফ অ্যাকাউন্ট হিসেবে ব্যবহৃত হচ্ছে।'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            existing_user.set_password(password)
+            existing_user.is_active = True
+            existing_user.save(update_fields=['password', 'is_active'])
+            profile, _ = UserProfile.objects.get_or_create(user=existing_user)
+            profile.role = 'engineer'
+            profile.is_active = True
+            if not profile.full_name:
+                profile.full_name = party.name
+            if not profile.phone and party.phone:
+                profile.phone = party.phone
+            profile.save(update_fields=['role', 'is_active', 'full_name', 'phone'])
+        else:
+            base_username = email[:140]
+            username = base_username
+            suffix = 1
+            while User.objects.filter(username__iexact=username).exists():
+                username = f'{base_username[:130]}_{suffix}'
+                suffix += 1
+            new_user = User.objects.create_user(
+                username=username,
+                email=email,
+                password=password,
+                first_name=(party.name or '')[:30],
+            )
+            profile, _ = UserProfile.objects.get_or_create(user=new_user)
+            profile.role = 'engineer'
+            profile.full_name = party.name
+            profile.phone = party.phone
+            profile.is_active = True
+            profile.save()
+
+        if (party.email or '').strip().lower() != email:
+            party.email = email
+            party.save(update_fields=['email'])
+
+        return Response(
+            {
+                'detail': 'ইঞ্জিনিয়ার পোর্টালের পাসওয়ার্ড সফলভাবে সেট করা হয়েছে।',
+                'email': email,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=['post'], url_path='resend-portal-credentials')
+    def resend_portal_credentials(self, request, pk=None):
+        party = self.get_object()
+        if party.party_type != 'engineer':
+            return Response(
+                {'detail': 'বর্তমানে শুধুমাত্র ইঞ্জিনিয়ার পোর্টাল চালু রয়েছে।'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not party.email:
+            return Response(
+                {'detail': 'এই প্রোফাইলে কোনো জিমেইল/ইমেইল যুক্ত নেই।'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        result = _provision_party_portal_account(party, force_reset=True)
+        if not result.get('ok'):
+            return Response(
+                {'detail': result.get('message', 'পোর্টাল তথ্য পাঠানো যায়নি।')},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response({'detail': result['message'], 'email': party.email}, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['post'], url_path='bulk-import')
     def bulk_import(self, request):
@@ -1915,6 +2011,12 @@ class LoginView(APIView):
                 'detail': 'আপনার জিমেইল অ্যাকাউন্টটির অ্যাক্সেস বন্ধ/নিষ্ক্রিয় করা হয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।'
             }, status=status.HTTP_403_FORBIDDEN)
 
+        # Customer portal is currently disabled in dokan-main (only Engineer Portal is active)
+        if get_user_role(user) == 'customer':
+            return Response({
+                'detail': 'কাস্টমার পোর্টাল বর্তমানে বন্ধ রয়েছে। অনুগ্রহ করে দোকানের সাথে যোগাযোগ করুন।'
+            }, status=status.HTTP_403_FORBIDDEN)
+
         # Check password correctness
         if not (user.check_password(raw_pass) or user.check_password(password)):
             return Response({
@@ -2167,6 +2269,851 @@ class BackupStatusView(APIView):
             "retention_days": retention,
             "ready": auto_enabled and bool(folder_id) and (has_sa_json or has_sa_file)
         })
+
+
+# ==========================================
+# CUSTOMER & ENGINEER PORTAL (READ-ONLY)
+# ==========================================
+
+def _generate_portal_password():
+    import secrets
+    alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    return 'DB' + ''.join(secrets.choice(alphabet) for _ in range(6))
+
+
+def _send_portal_transactional_email(to_email, subject, plain_msg, html_msg):
+    import os
+    import json as _json
+    import urllib.request as _urllib_request
+    import urllib.error as _urllib_error
+    from django.conf import settings as _settings
+    from django.core.mail import send_mail
+
+    brevo_api_key = (getattr(_settings, 'BREVO_API_KEY', '') or os.environ.get('BREVO_API_KEY', '')).strip()
+    if brevo_api_key:
+        sender_email = (
+            getattr(_settings, 'BREVO_SENDER_EMAIL', '')
+            or os.environ.get('BREVO_SENDER_EMAIL', '')
+            or getattr(_settings, 'EMAIL_HOST_USER', '')
+            or 'musabbinsharif321@gmail.com'
+        ).strip()
+        sender_name = (getattr(_settings, 'BREVO_SENDER_NAME', '') or os.environ.get('BREVO_SENDER_NAME', '') or 'Dokan ERP').strip()
+        payload = _json.dumps({
+            'sender': {'name': sender_name, 'email': sender_email},
+            'to': [{'email': to_email}],
+            'subject': subject,
+            'htmlContent': html_msg,
+            'textContent': plain_msg,
+        }).encode('utf-8')
+        req = _urllib_request.Request(
+            'https://api.brevo.com/v3/smtp/email',
+            data=payload,
+            headers={
+                'api-key': brevo_api_key,
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'User-Agent': 'Dokan-ERP/1.0',
+            },
+            method='POST',
+        )
+        try:
+            with _urllib_request.urlopen(req, timeout=15) as resp:
+                resp.read()
+        except _urllib_error.HTTPError as http_err:
+            err_body = http_err.read().decode('utf-8', errors='ignore')
+            raise RuntimeError(f'Brevo API HTTP {http_err.code}: {err_body}')
+        return True
+
+    if getattr(_settings, 'EMAIL_HOST_USER', '') and getattr(_settings, 'EMAIL_HOST_PASSWORD', ''):
+        send_mail(
+            subject=subject,
+            message=plain_msg,
+            from_email=getattr(_settings, 'DEFAULT_FROM_EMAIL', _settings.EMAIL_HOST_USER),
+            recipient_list=[to_email],
+            html_message=html_msg,
+            fail_silently=False,
+        )
+        return True
+    return False
+
+
+def _send_portal_credentials_email_async(to_email, party_name, portal_label, shop_name, password=None):
+    import html as _html
+    import logging
+    import threading
+
+    logger = logging.getLogger(__name__)
+
+    def _worker():
+        try:
+            safe_name = _html.escape(party_name or 'সম্মানিত ব্যবহারকারী')
+            safe_shop = _html.escape(shop_name or 'Dokan ERP')
+            safe_portal = _html.escape(portal_label)
+            safe_email = _html.escape(to_email)
+
+            if password:
+                safe_pass = _html.escape(password)
+                subject = f'{shop_name} — আপনার {portal_label} লগইন তথ্য'
+                plain_msg = (
+                    f'প্রিয় {party_name},\n\n'
+                    f'{shop_name}-এর {portal_label} অ্যাকাউন্ট তৈরি করা হয়েছে।\n'
+                    f'জিমেইল: {to_email}\n'
+                    f'পাসওয়ার্ড: {password}\n\n'
+                    f'লগইন করার পর পোর্টাল থেকেই পাসওয়ার্ড পরিবর্তন করে নিতে পারবেন।\n'
+                    f'ধন্যবাদ,\n{shop_name}'
+                )
+                html_msg = (
+                    f'<div style="font-family:Segoe UI,Arial,sans-serif;max-width:540px;margin:0 auto;padding:24px;border:1px solid #e6dcc8;border-radius:16px;background:#ffffff;color:#2e2316;">'
+                    f'<h2 style="margin:0 0 8px;color:#0f293a;">{safe_shop}</h2>'
+                    f'<p style="margin:0 0 16px;font-size:13px;color:#9a741c;font-weight:bold;">{safe_portal} অ্যাক্সেস</p>'
+                    f'<p style="font-size:14px;line-height:1.6;">প্রিয় <strong>{safe_name}</strong>,<br/>'
+                    f'{safe_shop}-এর <strong>{safe_portal}</strong>-এ আপনার অ্যাকাউন্ট চালু করা হয়েছে। নিচের তথ্য দিয়ে লগইন করে আপনার হিসাব দেখতে পারবেন:</p>'
+                    f'<div style="background:#faf8f5;border:1px solid #e6dcc8;border-radius:12px;padding:16px;margin:16px 0;">'
+                    f'<p style="margin:0 0 8px;font-size:14px;"><strong>জিমেইল (Login ID):</strong> {safe_email}</p>'
+                    f'<p style="margin:0;font-size:16px;"><strong>পাসওয়ার্ড:</strong> <span style="background:#0f293a;color:#fde68a;padding:4px 10px;border-radius:6px;letter-spacing:1px;font-family:monospace;">{safe_pass}</span></p>'
+                    f'</div>'
+                    f'<p style="font-size:13px;color:#5c4c3a;">নিরাপত্তার জন্য লগইন করার পর পোর্টাল থেকেই নিজের পছন্দের পাসওয়ার্ড সেট করে নিতে পারবেন।</p>'
+                    f'</div>'
+                )
+            else:
+                subject = f'{shop_name} — আপনার {portal_label} যুক্ত করা হয়েছে'
+                plain_msg = (
+                    f'প্রিয় {party_name},\n\n'
+                    f'আপনার বিদ্যমান অ্যাকাউন্ট ({to_email})-এর সাথে {shop_name}-এর {portal_label} যুক্ত করা হয়েছে। '
+                    f'আপনার আগের পাসওয়ার্ড দিয়েই লগইন করে হিসাব দেখতে পারবেন।\n\nধন্যবাদ,\n{shop_name}'
+                )
+                html_msg = (
+                    f'<div style="font-family:Segoe UI,Arial,sans-serif;max-width:540px;margin:0 auto;padding:24px;border:1px solid #e6dcc8;border-radius:16px;background:#ffffff;color:#2e2316;">'
+                    f'<h2 style="margin:0 0 8px;color:#0f293a;">{safe_shop}</h2>'
+                    f'<p style="font-size:14px;line-height:1.6;">প্রিয় <strong>{safe_name}</strong>,<br/>'
+                    f'আপনার বিদ্যমান অ্যাকাউন্ট (<strong>{safe_email}</strong>)-এর সাথে <strong>{safe_shop}</strong>-এর {safe_portal} যুক্ত করা হয়েছে।</p>'
+                    f'</div>'
+                )
+
+            _send_portal_transactional_email(to_email, subject, plain_msg, html_msg)
+        except Exception as exc:
+            logger.warning('Portal credential email failed for %s: %s', to_email, exc)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _provision_party_portal_account(party, force_reset=False):
+    # Only Engineer Portal is enabled in dokan-main (Customer Portal disabled)
+    if not party or party.party_type != 'engineer':
+        return {'ok': False, 'message': 'বর্তমানে শুধুমাত্র ইঞ্জিনিয়ার পোর্টাল চালু রয়েছে।'}
+
+    email = (party.email or '').strip().lower()
+    if not email or '@' not in email:
+        return {'ok': False, 'message': 'বৈধ ইমেইল পাওয়া যায়নি।'}
+
+    target_role = 'engineer'
+    portal_label = 'ইঞ্জিনিয়ার পোর্টাল'
+
+    shop_settings = ShopSettings.objects.first()
+    shop_name = shop_settings.business_name if shop_settings and shop_settings.business_name else 'মেসার্স দেলোয়ার এন্ড ব্রাদার্স'
+
+    existing_user = User.objects.filter(email__iexact=email).first()
+    if existing_user:
+        existing_role = get_user_role(existing_user)
+        if existing_role not in ('customer', 'engineer'):
+            return {
+                'ok': False,
+                'message': 'এই জিমেইলটি ইতিমধ্যে একটি ERP অ্যাডমিন/স্টাফ অ্যাকাউন্ট হিসেবে ব্যবহৃত হচ্ছে।',
+            }
+        if force_reset:
+            raw_password = _generate_portal_password()
+            existing_user.set_password(raw_password)
+            existing_user.is_active = True
+            existing_user.save(update_fields=['password', 'is_active'])
+            profile, _ = UserProfile.objects.get_or_create(user=existing_user)
+            profile.role = target_role
+            profile.is_active = True
+            if not profile.full_name:
+                profile.full_name = party.name
+            profile.save(update_fields=['role', 'is_active', 'full_name'])
+            _send_portal_credentials_email_async(email, party.name, portal_label, shop_name, password=raw_password)
+            return {'ok': True, 'message': f'{email}-এ নতুন পোর্টাল পাসওয়ার্ড পাঠানো হয়েছে।'}
+        _send_portal_credentials_email_async(email, party.name, portal_label, shop_name, password=None)
+        return {'ok': True, 'message': f'{email}-এ পোর্টাল নোটিফিকেশন পাঠানো হয়েছে।'}
+
+    raw_password = _generate_portal_password()
+    base_username = email[:140]
+    username = base_username
+    suffix = 1
+    while User.objects.filter(username__iexact=username).exists():
+        username = f'{base_username[:130]}_{suffix}'
+        suffix += 1
+
+    new_user = User.objects.create_user(
+        username=username,
+        email=email,
+        password=raw_password,
+        first_name=(party.name or '')[:30],
+    )
+    profile, _ = UserProfile.objects.get_or_create(user=new_user)
+    profile.role = target_role
+    profile.full_name = party.name
+    profile.phone = party.phone
+    profile.is_active = True
+    profile.save()
+
+    _send_portal_credentials_email_async(email, party.name, portal_label, shop_name, password=raw_password)
+    return {'ok': True, 'message': f'{email}-এ অটো-জেনারেটেড পাসওয়ার্ড পাঠানো হয়েছে।'}
+
+
+class PortalMeView(APIView):
+    """
+    Dedicated read-only Engineer & Customer Portal endpoint for single-tenant Dokan ERP.
+    Strictly scoped to Party records matching the authenticated user's email.
+    Never exposes shop purchase costs, profit margins, bank balances, or other parties' data.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    BN_MONTHS = {
+        1: 'জানু', 2: 'ফেব্রু', 3: 'মার্চ', 4: 'এপ্রিল',
+        5: 'মে', 6: 'জুন', 7: 'জুলাই', 8: 'আগস্ট',
+        9: 'সেপ্টে', 10: 'অক্টো', 11: 'নভে', 12: 'ডিসে',
+    }
+
+    def _to_float(self, val):
+        try:
+            return round(float(val or 0), 2)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _parse_json_meta(self, raw_text):
+        if not raw_text:
+            return {}
+        import json as _json
+        try:
+            parsed = _json.loads(raw_text)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    def _safe_note(self, raw_text):
+        if not raw_text:
+            return ''
+        trimmed = raw_text.strip()
+        if trimmed.startswith('{') or trimmed.startswith('['):
+            return ''
+        return trimmed
+
+    def _classify_material(self, product_name, unit, quantity):
+        name_l = (product_name or '').lower()
+        unit_l = (unit or '').lower()
+        qty = self._to_float(quantity)
+        if 'বস্তা' in unit_l or 'bag' in unit_l or 'সিমেন্ট' in name_l or 'cement' in name_l:
+            return ('cement', qty)
+        if (
+            'কেজি' in unit_l or 'kg' in unit_l or 'টন' in unit_l or 'ton' in unit_l
+            or 'রড' in name_l or 'rod' in name_l or 'bsrm' in name_l or 'aks' in name_l
+            or 'ksrm' in name_l or 'gsrm' in name_l or 'steel' in name_l or 'mm' in name_l
+        ):
+            if 'টন' in unit_l or 'ton' in unit_l:
+                return ('rod', round(qty * 1000.0, 2))
+            return ('rod', qty)
+        return ('other', qty)
+
+    def _last_six_month_keys(self):
+        now = timezone.localtime(timezone.now())
+        y, m = now.year, now.month
+        keys = []
+        for _ in range(6):
+            keys.append((y, m))
+            m -= 1
+            if m == 0:
+                m = 12
+                y -= 1
+        keys.reverse()
+        return [
+            (f'{yr:04d}-{mo:02d}', f'{self.BN_MONTHS.get(mo, str(mo))} {str(yr)[2:]}')
+            for yr, mo in keys
+        ]
+
+    def get(self, request):
+        user = request.user
+        email = (user.email or '').strip().lower()
+        if not email:
+            return Response({'profiles': [], 'email': ''}, status=status.HTTP_200_OK)
+
+        # Only Engineer Portal is enabled in dokan-main (Customer Portal disabled)
+        parties = (
+            Party.objects.filter(email__iexact=email, party_type='engineer')
+            .prefetch_related('sites')
+            .order_by('-created_at')
+        )
+
+        shop_settings = ShopSettings.objects.first()
+        bank_accounts = []
+        for b in Bank.objects.all().order_by('id'):
+            if b.account_number or b.bank_name or b.name:
+                bank_accounts.append({
+                    'name': b.name or '',
+                    'bank_name': b.bank_name or '',
+                    'account_number': b.account_number or '',
+                    'branch': b.branch or '',
+                })
+
+        shop_info = {
+            'id': shop_settings.id if shop_settings else 1,
+            'business_name': (shop_settings.business_name if shop_settings and shop_settings.business_name else 'মেসার্স দেলোয়ার এন্ড ব্রাদার্স'),
+            'phone': (shop_settings.phone if shop_settings else ''),
+            'address': (shop_settings.address if shop_settings else ''),
+            'logo_url': (shop_settings.logo_url if shop_settings else None),
+            'currency': (shop_settings.currency if shop_settings and shop_settings.currency else '৳'),
+            'receipt_footer': (shop_settings.receipt_footer if shop_settings and shop_settings.receipt_footer else 'ধন্যবাদ, আবার আসবেন!'),
+            'bank_accounts': bank_accounts,
+        }
+
+        month_slots = self._last_six_month_keys()
+        profiles_payload = []
+
+        for party in parties:
+            if party.party_type == 'engineer':
+                note_meta = self._parse_json_meta(party.note)
+                rod_rate = self._to_float(note_meta.get('rodCommissionRate'))
+                cement_rate = self._to_float(note_meta.get('cementCommissionRate'))
+
+                sales_qs = (
+                    Transaction.objects.filter(transaction_type='sale')
+                    .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                    .exclude(notes__contains='isHistoricalLedger')
+                    .order_by('-created_at')
+                )
+
+                commission_entries = []
+                total_earned = 0.0
+                total_rod_kg = 0.0
+                total_cement_bags = 0.0
+                monthly_map = {
+                    mk: {'month': mk, 'label': lbl, 'commission': 0.0, 'payout': 0.0, 'rod_kg': 0.0, 'cement_bags': 0.0}
+                    for mk, lbl in month_slots
+                }
+                client_map = {}
+                unique_clients = set()
+                unique_sites = set()
+
+                for tx in sales_qs:
+                    meta = self._parse_json_meta(tx.notes)
+                    eng_id = meta.get('engineerId') or meta.get('selectedEngineerId')
+                    if eng_id is None or str(eng_id) != str(party.id):
+                        continue
+                    comm = self._to_float(meta.get('engineerTotalCommission'))
+                    r_kg = self._to_float(meta.get('engineerRodKg'))
+                    r_rate = self._to_float(meta.get('engineerRodRate'))
+                    c_bag = self._to_float(meta.get('engineerCementBags'))
+                    c_rate = self._to_float(meta.get('engineerCementRate'))
+                    if comm <= 0:
+                        comm = round((r_kg * r_rate) + (c_bag * c_rate), 2)
+
+                    total_earned = round(total_earned + comm, 2)
+                    total_rod_kg = round(total_rod_kg + r_kg, 2)
+                    total_cement_bags = round(total_cement_bags + c_bag, 2)
+
+                    local_dt = timezone.localtime(tx.created_at)
+                    mk = local_dt.strftime('%Y-%m')
+                    if mk in monthly_map:
+                        monthly_map[mk]['commission'] = round(monthly_map[mk]['commission'] + comm, 2)
+                        monthly_map[mk]['rod_kg'] = round(monthly_map[mk]['rod_kg'] + r_kg, 2)
+                        monthly_map[mk]['cement_bags'] = round(monthly_map[mk]['cement_bags'] + c_bag, 2)
+
+                    cust_name = (tx.party_name or (tx.party.name if tx.party else '') or 'সাধারণ গ্রাহক').strip()
+                    s_name = (tx.site_name or '').strip()
+                    unique_clients.add(cust_name)
+                    if s_name:
+                        unique_sites.add(f'{cust_name}::{s_name}')
+
+                    ckey = (cust_name, s_name)
+                    if ckey not in client_map:
+                        client_map[ckey] = {
+                            'customer_name': cust_name,
+                            'site_name': s_name,
+                            'sales_count': 0,
+                            'rod_kg': 0.0,
+                            'cement_bags': 0.0,
+                            'commission': 0.0,
+                        }
+                    client_map[ckey]['sales_count'] += 1
+                    client_map[ckey]['rod_kg'] = round(client_map[ckey]['rod_kg'] + r_kg, 2)
+                    client_map[ckey]['cement_bags'] = round(client_map[ckey]['cement_bags'] + c_bag, 2)
+                    client_map[ckey]['commission'] = round(client_map[ckey]['commission'] + comm, 2)
+
+                    commission_entries.append({
+                        'id': tx.id,
+                        'invoice_no': tx.invoice_no,
+                        'date': local_dt.strftime('%Y-%m-%d'),
+                        'customer_name': cust_name,
+                        'site_name': s_name,
+                        'rod_kg': r_kg,
+                        'rod_rate': r_rate,
+                        'cement_bags': c_bag,
+                        'cement_rate': c_rate,
+                        'commission': comm,
+                    })
+
+                payout_qs = (
+                    Transaction.objects.filter(party=party, transaction_type='payment_out')
+                    .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                    .order_by('-created_at')
+                )
+                payouts = []
+                total_paid = 0.0
+                for ptx in payout_qs:
+                    amt = self._to_float(ptx.paid_amount or ptx.total_amount)
+                    total_paid = round(total_paid + amt, 2)
+                    local_dt = timezone.localtime(ptx.created_at)
+                    mk = local_dt.strftime('%Y-%m')
+                    if mk in monthly_map:
+                        monthly_map[mk]['payout'] = round(monthly_map[mk]['payout'] + amt, 2)
+                    payouts.append({
+                        'id': ptx.id,
+                        'invoice_no': ptx.invoice_no,
+                        'date': local_dt.strftime('%Y-%m-%d'),
+                        'amount': amt,
+                        'payment_method': ptx.payment_method,
+                        'note': self._safe_note(ptx.notes),
+                    })
+
+                client_breakdown = sorted(
+                    client_map.values(),
+                    key=lambda x: x['commission'],
+                    reverse=True,
+                )
+
+                profiles_payload.append({
+                    'portal_type': 'engineer',
+                    'party_id': party.id,
+                    'name': party.name,
+                    'phone': party.phone,
+                    'email': party.email,
+                    'address': party.address or '',
+                    'photo_url': party.photo_url or '',
+                    'shop': shop_info,
+                    'summary': {
+                        'rod_commission_rate': rod_rate,
+                        'cement_commission_rate': cement_rate,
+                        'total_commission_earned': round(total_earned, 2),
+                        'total_commission_paid': round(total_paid, 2),
+                        'commission_due': round(total_earned - total_paid, 2),
+                        'total_rod_kg': round(total_rod_kg, 2),
+                        'total_cement_bags': round(total_cement_bags, 2),
+                        'total_referred_sales_count': len(commission_entries),
+                        'active_clients_count': len(unique_clients),
+                        'active_sites_count': len(unique_sites),
+                    },
+                    'monthly_trend': [monthly_map[mk] for mk, _ in month_slots],
+                    'client_breakdown': client_breakdown[:30],
+                    'commission_entries': commission_entries[:150],
+                    'payouts': payouts[:150],
+                })
+            else:
+                site_map = {}
+                sites = []
+                for s in party.sites.all():
+                    site_obj = {
+                        'id': s.id,
+                        'name': s.name,
+                        'address': s.address,
+                        'contact_person': s.contact_person,
+                        'contact_phone': s.contact_phone,
+                    }
+                    sites.append(site_obj)
+                    site_map[s.id] = {
+                        **site_obj,
+                        'total_sales': 0.0,
+                        'total_paid': 0.0,
+                        'total_due': 0.0,
+                        'tx_count': 0,
+                        'rod_kg': 0.0,
+                        'cement_bags': 0.0,
+                    }
+
+                tx_qs = (
+                    Transaction.objects.filter(
+                        party=party,
+                        transaction_type__in=['sale', 'sale_return', 'payment_in'],
+                    )
+                    .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                    .prefetch_related('items')
+                    .order_by('-created_at')
+                )
+
+                transactions_list = []
+                pending_cheques = []
+                total_paid_sum = 0.0
+                total_rod_kg = 0.0
+                total_cement_bags = 0.0
+                total_other_items = 0
+                total_invoices = 0
+                monthly_map = {
+                    mk: {'month': mk, 'label': lbl, 'sales': 0.0, 'paid': 0.0}
+                    for mk, lbl in month_slots
+                }
+                running_due = self._to_float(party.total_due)
+
+                for tx in tx_qs[:150]:
+                    t_total = self._to_float(tx.total_amount)
+                    t_paid = self._to_float(tx.paid_amount)
+                    t_due = self._to_float(tx.due_amount)
+
+                    if tx.transaction_type in ('sale', 'payment_in'):
+                        total_paid_sum = round(total_paid_sum + t_paid, 2)
+
+                    local_dt = timezone.localtime(tx.created_at)
+                    mk = local_dt.strftime('%Y-%m')
+                    if mk in monthly_map:
+                        if tx.transaction_type == 'sale':
+                            monthly_map[mk]['sales'] = round(monthly_map[mk]['sales'] + t_total, 2)
+                            monthly_map[mk]['paid'] = round(monthly_map[mk]['paid'] + t_paid, 2)
+                        elif tx.transaction_type == 'payment_in':
+                            monthly_map[mk]['paid'] = round(monthly_map[mk]['paid'] + t_paid, 2)
+
+                    items_list = []
+                    tx_rod_kg = 0.0
+                    tx_cement_bags = 0.0
+                    for it in tx.items.all():
+                        q = self._to_float(it.quantity)
+                        items_list.append({
+                            'product_name': it.product_name,
+                            'quantity': q,
+                            'unit': it.unit,
+                            'price': self._to_float(it.price),
+                            'total': self._to_float(it.total),
+                        })
+                        if tx.transaction_type == 'sale':
+                            kind, val = self._classify_material(it.product_name, it.unit, q)
+                            if kind == 'rod':
+                                tx_rod_kg = round(tx_rod_kg + val, 2)
+                            elif kind == 'cement':
+                                tx_cement_bags = round(tx_cement_bags + val, 2)
+                            else:
+                                total_other_items += 1
+
+                    if tx.transaction_type == 'sale':
+                        total_invoices += 1
+                        total_rod_kg = round(total_rod_kg + tx_rod_kg, 2)
+                        total_cement_bags = round(total_cement_bags + tx_cement_bags, 2)
+
+                    if tx.customer_site_id and tx.customer_site_id in site_map:
+                        sm = site_map[tx.customer_site_id]
+                        sm['tx_count'] += 1
+                        if tx.transaction_type == 'sale':
+                            sm['total_sales'] = round(sm['total_sales'] + t_total, 2)
+                            sm['total_paid'] = round(sm['total_paid'] + t_paid, 2)
+                            sm['total_due'] = round(sm['total_due'] + t_due, 2)
+                            sm['rod_kg'] = round(sm['rod_kg'] + tx_rod_kg, 2)
+                            sm['cement_bags'] = round(sm['cement_bags'] + tx_cement_bags, 2)
+                        elif tx.transaction_type == 'payment_in':
+                            sm['total_paid'] = round(sm['total_paid'] + t_paid, 2)
+                            sm['total_due'] = round(max(0.0, sm['total_due'] - t_paid), 2)
+
+                    row_running_balance = round(running_due, 2)
+                    if tx.transaction_type == 'sale':
+                        running_due = round(running_due - (t_total - t_paid), 2)
+                    elif tx.transaction_type == 'payment_in':
+                        running_due = round(running_due + t_paid, 2)
+                    elif tx.transaction_type == 'sale_return':
+                        running_due = round(running_due + (t_total - t_paid), 2)
+
+                    transactions_list.append({
+                        'id': tx.id,
+                        'invoice_no': tx.invoice_no,
+                        'transaction_type': tx.transaction_type,
+                        'date': local_dt.strftime('%Y-%m-%d'),
+                        'site_id': tx.customer_site_id,
+                        'site_name': tx.site_name or (tx.customer_site.name if tx.customer_site else ''),
+                        'site_address': tx.site_address or (tx.customer_site.address if tx.customer_site else ''),
+                        'subtotal': self._to_float(tx.subtotal),
+                        'discount': self._to_float(tx.discount),
+                        'total_amount': t_total,
+                        'paid_amount': t_paid,
+                        'due_amount': t_due,
+                        'running_balance': row_running_balance,
+                        'payment_method': tx.payment_method,
+                        'cheque_number': tx.cheque_number,
+                        'cheque_bank': tx.cheque_bank,
+                        'cheque_due_date': str(tx.cheque_due_date) if tx.cheque_due_date else None,
+                        'cheque_status': tx.cheque_status if tx.payment_method == 'cheque' else None,
+                        'note': self._safe_note(tx.notes),
+                        'items': items_list,
+                    })
+
+                    if tx.payment_method == 'cheque' and tx.cheque_status == 'pending':
+                        pending_cheques.append({
+                            'invoice_no': tx.invoice_no,
+                            'amount': self._to_float(tx.paid_amount or tx.total_amount),
+                            'cheque_number': tx.cheque_number or '',
+                            'cheque_bank': tx.cheque_bank or '',
+                            'due_date': str(tx.cheque_due_date) if tx.cheque_due_date else None,
+                        })
+
+                profiles_payload.append({
+                    'portal_type': 'customer',
+                    'party_id': party.id,
+                    'name': party.name,
+                    'business_name': party.business_name or '',
+                    'phone': party.phone,
+                    'email': party.email,
+                    'address': party.address or '',
+                    'shop': shop_info,
+                    'summary': {
+                        'total_sales': self._to_float(party.total_sales),
+                        'total_paid': round(total_paid_sum, 2),
+                        'total_due': self._to_float(party.total_due),
+                        'advance_balance': self._to_float(party.advance_balance),
+                        'credit_limit': self._to_float(party.credit_limit),
+                    },
+                    'material_summary': {
+                        'total_rod_kg': round(total_rod_kg, 2),
+                        'total_cement_bags': round(total_cement_bags, 2),
+                        'total_other_items': total_other_items,
+                        'total_invoices': total_invoices,
+                    },
+                    'monthly_trend': [monthly_map[mk] for mk, _ in month_slots],
+                    'sites': sites,
+                    'site_summaries': list(site_map.values()),
+                    'transactions': transactions_list,
+                    'pending_cheques': pending_cheques,
+                })
+
+        return Response({
+            'email': email,
+            'role': get_user_role(user),
+            'profiles': profiles_payload,
+        }, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        user = request.user
+        if get_user_role(user) != 'engineer':
+            return Response({'detail': 'অনুমতি নেই।'}, status=status.HTTP_403_FORBIDDEN)
+
+        email = (user.email or '').strip().lower()
+        if not email:
+            return Response({'detail': 'ইমেইল পাওয়া যায়নি।'}, status=status.HTTP_400_BAD_REQUEST)
+
+        photo_url = str(request.data.get('photo_url') or '').strip()
+        if photo_url and not (photo_url.startswith('data:image/') or photo_url.startswith('http://') or photo_url.startswith('https://')):
+            return Response({'detail': 'সঠিক ছবি নির্বাচন করুন।'}, status=status.HTTP_400_BAD_REQUEST)
+        if len(photo_url) > 3_000_000:
+            return Response({'detail': 'ছবির সাইজ ২MB এর কম হতে হবে।'}, status=status.HTTP_400_BAD_REQUEST)
+
+        Party.objects.filter(party_type='engineer', email__iexact=email).update(photo_url=photo_url)
+        profile = getattr(user, 'profile', None)
+        if profile:
+            profile.avatar = photo_url
+            profile.save(update_fields=['avatar'])
+
+        return Response({
+            'detail': 'প্রোফাইল ছবি সফলভাবে আপডেট হয়েছে।',
+            'photo_url': photo_url,
+        }, status=status.HTTP_200_OK)
+
+
+class PortalWithdrawRequestView(APIView):
+    """
+    Engineer Commission Withdrawal Request workflow:
+    - GET /api/portal/withdraw-requests/ (engineer): list own requests + pending_count
+    - GET /api/portal/withdraw-requests/ (admin/developer/viewer): list all requests + pending_count
+    - GET /api/portal/withdraw-requests/<id>/ : single request detail (for auto-fill in Payment Out)
+    - POST /api/portal/withdraw-requests/ (engineer): submit a new MFS (bKash/Nagad/Rocket/Upay) or Bank withdraw request
+    - PATCH /api/portal/withdraw-requests/<id>/ (admin/developer): mark request paid or rejected
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    MFS_LABELS = {
+        'bkash': 'বিকাশ (bKash)',
+        'nagad': 'নগদ (Nagad)',
+        'rocket': 'রকেট (Rocket)',
+        'upay': 'উপায় (Upay)',
+    }
+
+    def _serialize(self, req):
+        local_dt = timezone.localtime(req.created_at) if timezone.is_aware(req.created_at) else req.created_at
+        proc_dt = None
+        if req.processed_at:
+            proc_dt = (timezone.localtime(req.processed_at) if timezone.is_aware(req.processed_at) else req.processed_at).isoformat()
+        return {
+            'id': req.id,
+            'party_id': req.party_id,
+            'party_name': req.party.name,
+            'party_phone': req.party.phone or '',
+            'party_email': req.party.email or '',
+            'amount': round(float(req.amount or 0), 2),
+            'payout_channel': req.payout_channel,
+            'mfs_provider': req.mfs_provider or '',
+            'mfs_provider_label': self.MFS_LABELS.get(req.mfs_provider or '', ''),
+            'mfs_number': req.mfs_number or '',
+            'bank_name': req.bank_name or '',
+            'bank_branch': req.bank_branch or '',
+            'bank_account_name': req.bank_account_name or '',
+            'bank_account_number': req.bank_account_number or '',
+            'routing_number': req.routing_number or '',
+            'note': req.note or '',
+            'status': req.status,
+            'paid_transaction_id': req.paid_transaction_id,
+            'admin_note': req.admin_note or '',
+            'created_at': local_dt.isoformat(),
+            'processed_at': proc_dt,
+        }
+
+    def _get_engineer_party(self, user, requested_party_id=None):
+        email = (user.email or '').strip().lower()
+        if not email:
+            return None
+        qs = Party.objects.filter(party_type='engineer', email__iexact=email).order_by('id')
+        if requested_party_id:
+            p = qs.filter(id=requested_party_id).first()
+            if p:
+                return p
+        return qs.first()
+
+    def get(self, request, pk=None):
+        role = get_user_role(request.user)
+
+        if role == 'engineer':
+            party = self._get_engineer_party(request.user, request.query_params.get('party_id'))
+            if not party:
+                return Response({'pending_count': 0, 'requests': []})
+            qs = EngineerWithdrawRequest.objects.select_related('party').filter(party=party)
+            if pk is not None:
+                obj = qs.filter(id=pk).first()
+                if not obj:
+                    return Response({'detail': 'রিকোয়েস্ট পাওয়া যায়নি।'}, status=status.HTTP_404_NOT_FOUND)
+                return Response(self._serialize(obj))
+            items = list(qs[:50])
+            pending_count = sum(1 for r in items if r.status == 'pending')
+            return Response({
+                'pending_count': pending_count,
+                'requests': [self._serialize(r) for r in items],
+            })
+
+        if role in ('developer', 'admin', 'viewer', 'staff'):
+            qs = EngineerWithdrawRequest.objects.select_related('party').all()
+            if pk is not None:
+                obj = qs.filter(id=pk).first()
+                if not obj:
+                    return Response({'detail': 'রিকোয়েস্ট পাওয়া যায়নি।'}, status=status.HTTP_404_NOT_FOUND)
+                return Response(self._serialize(obj))
+
+            status_filter = (request.query_params.get('status') or '').strip()
+            if status_filter in ('pending', 'paid', 'rejected'):
+                qs = qs.filter(status=status_filter)
+
+            pending_count = EngineerWithdrawRequest.objects.filter(status='pending').count()
+            # Put pending first, then recent processed
+            pending_list = list(qs.filter(status='pending')[:30])
+            other_list = list(qs.exclude(status='pending')[:15])
+            combined = pending_list + other_list
+            return Response({
+                'pending_count': pending_count,
+                'requests': [self._serialize(r) for r in combined],
+            })
+
+        return Response({'detail': 'অনুমতি নেই।'}, status=status.HTTP_403_FORBIDDEN)
+
+    def post(self, request):
+        role = get_user_role(request.user)
+        if role != 'engineer':
+            return Response(
+                {'detail': 'শুধুমাত্র ইঞ্জিনিয়ার পোর্টাল থেকে উত্তোলন রিকোয়েস্ট পাঠানো যাবে।'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        party = self._get_engineer_party(request.user, request.data.get('party_id'))
+        if not party:
+            return Response({'detail': 'ইঞ্জিনিয়ার প্রোফাইল পাওয়া যায়নি।'}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            amount = Decimal(str(request.data.get('amount') or '0')).quantize(Decimal('0.01'))
+        except Exception:
+            return Response({'detail': 'সঠিক টাকার পরিমাণ লিখুন।'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if amount <= 0:
+            return Response({'detail': 'উত্তোলনের পরিমাণ ০ টাকার বেশি হতে হবে।'}, status=status.HTTP_400_BAD_REQUEST)
+
+        channel = (request.data.get('payout_channel') or '').strip().lower()
+        if channel not in ('mfs', 'bank'):
+            return Response({'detail': 'পেমেন্ট মাধ্যম (MFS অথবা Bank) নির্বাচন করুন।'}, status=status.HTTP_400_BAD_REQUEST)
+
+        mfs_provider = ''
+        mfs_number = ''
+        bank_name = ''
+        bank_branch = ''
+        bank_account_name = ''
+        bank_account_number = ''
+        routing_number = ''
+
+        if channel == 'mfs':
+            mfs_provider = (request.data.get('mfs_provider') or '').strip().lower()
+            mfs_number = (request.data.get('mfs_number') or '').strip()
+            if mfs_provider not in ('bkash', 'nagad', 'rocket', 'upay'):
+                return Response({'detail': 'বিকাশ, নগদ, রকেট বা উপায় নির্বাচন করুন।'}, status=status.HTTP_400_BAD_REQUEST)
+            digits_only = ''.join(ch for ch in mfs_number if ch.isdigit())
+            if len(digits_only) < 11:
+                return Response({'detail': 'সঠিক ১১ সংখ্যার মোবাইল ব্যাংকিং নম্বর দিন।'}, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            bank_name = (request.data.get('bank_name') or '').strip()
+            bank_branch = (request.data.get('bank_branch') or '').strip()
+            bank_account_name = (request.data.get('bank_account_name') or '').strip()
+            bank_account_number = (request.data.get('bank_account_number') or '').strip()
+            routing_number = (request.data.get('routing_number') or '').strip()
+            if not bank_name:
+                return Response({'detail': 'ব্যাংকের নাম প্রদান করুন।'}, status=status.HTTP_400_BAD_REQUEST)
+            if not bank_account_name:
+                return Response({'detail': 'অ্যাকাউন্ট হোল্ডারের নাম প্রদান করুন।'}, status=status.HTTP_400_BAD_REQUEST)
+            if not bank_account_number:
+                return Response({'detail': 'ব্যাংক অ্যাকাউন্ট নম্বর প্রদান করুন।'}, status=status.HTTP_400_BAD_REQUEST)
+
+        note = (request.data.get('note') or '').strip()[:500]
+
+        obj = EngineerWithdrawRequest.objects.create(
+            party=party,
+            amount=amount,
+            payout_channel=channel,
+            mfs_provider=mfs_provider,
+            mfs_number=mfs_number,
+            bank_name=bank_name,
+            bank_branch=bank_branch,
+            bank_account_name=bank_account_name,
+            bank_account_number=bank_account_number,
+            routing_number=routing_number,
+            note=note,
+            status='pending',
+        )
+        return Response(self._serialize(obj), status=status.HTTP_201_CREATED)
+
+    def patch(self, request, pk=None):
+        role = get_user_role(request.user)
+        if role not in ('developer', 'admin'):
+            return Response({'detail': 'এই অ্যাকশনের অনুমতি শুধুমাত্র অ্যাডমিন/ডেভেলপারের রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+
+        obj = EngineerWithdrawRequest.objects.select_related('party').filter(id=pk).first()
+        if not obj:
+            return Response({'detail': 'উত্তোলন রিকোয়েস্ট পাওয়া যায়নি।'}, status=status.HTTP_404_NOT_FOUND)
+
+        new_status = (request.data.get('status') or '').strip().lower()
+        if new_status in ('pending', 'paid', 'rejected'):
+            obj.status = new_status
+            if new_status in ('paid', 'rejected'):
+                obj.processed_at = timezone.now()
+            else:
+                obj.processed_at = None
+
+        if 'admin_note' in request.data:
+            obj.admin_note = str(request.data.get('admin_note') or '').strip()[:500]
+
+        paid_tx_id = request.data.get('paid_transaction_id')
+        if paid_tx_id:
+            tx = Transaction.objects.filter(id=paid_tx_id).first()
+            if tx:
+                obj.paid_transaction = tx
+
+        obj.save()
+        return Response(self._serialize(obj), status=status.HTTP_200_OK)
+
+
+
 
 
 

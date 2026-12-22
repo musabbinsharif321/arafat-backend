@@ -18,7 +18,9 @@ from .views import (
     LogoutView,
     UserManagementViewSet,
     BackupTriggerView,
-    BackupStatusView
+    BackupStatusView,
+    PortalMeView,
+    PortalWithdrawRequestView,
 )
 
 router = DefaultRouter()
@@ -39,6 +41,9 @@ urlpatterns = [
     path('auth/login/', LoginView.as_view(), name='auth-login'),
     path('auth/me/', MeView.as_view(), name='auth-me'),
     path('auth/logout/', LogoutView.as_view(), name='auth-logout'),
+    path('portal/me/', PortalMeView.as_view(), name='portal-me'),
+    path('portal/withdraw-requests/', PortalWithdrawRequestView.as_view(), name='portal-withdraw-requests'),
+    path('portal/withdraw-requests/<int:pk>/', PortalWithdrawRequestView.as_view(), name='portal-withdraw-request-detail'),
     path('dashboard/stats/', DashboardStatsView.as_view(), name='dashboard-stats'),
     path('backup/trigger/', BackupTriggerView.as_view(), name='backup-trigger'),
     path('backup/status/', BackupStatusView.as_view(), name='backup-status'),

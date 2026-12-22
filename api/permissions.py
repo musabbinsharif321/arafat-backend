@@ -34,6 +34,10 @@ class RoleBasedAccessPermission(permissions.BasePermission):
 
         role = get_user_role(request.user)
 
+        # 0. Portal roles (customer / engineer) are strictly blocked from all main ERP APIs
+        if role in ('customer', 'engineer'):
+            raise PermissionDenied('পোর্টাল অ্যাকাউন্ট থেকে মূল ERP ডেটা অ্যাক্সেস করার অনুমতি নেই।')
+
         # 1. Developer has unrestricted access
         if role == 'developer':
             return True
@@ -67,6 +71,9 @@ class RoleBasedAccessPermission(permissions.BasePermission):
             return False
 
         role = get_user_role(request.user)
+
+        if role in ('customer', 'engineer'):
+            raise PermissionDenied('পোর্টাল অ্যাকাউন্ট থেকে মূল ERP ডেটা অ্যাক্সেস করার অনুমতি নেই।')
 
         if role == 'developer':
             return True
