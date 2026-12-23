@@ -55,6 +55,11 @@ class Party(models.Model):
     joined_date = models.DateField(default=timezone.localdate)
     note = models.TextField(blank=True, null=True)
     photo_url = models.TextField(blank=True, null=True)
+    bank_name = models.CharField(max_length=150, blank=True, default='')
+    bank_branch = models.CharField(max_length=150, blank=True, default='')
+    bank_account_name = models.CharField(max_length=150, blank=True, default='')
+    bank_account_number = models.CharField(max_length=100, blank=True, default='')
+    routing_number = models.CharField(max_length=50, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

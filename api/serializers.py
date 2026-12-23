@@ -155,7 +155,7 @@ class PartySerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         if isinstance(data, dict):
             mutable_data = data.copy()
-            for key in ['phone', 'alt_phone', 'opening_balance', 'credit_limit', 'discount_percent', 'credit_days', 'postcode', 'nid', 'tin_number']:
+            for key in ['phone', 'alt_phone', 'opening_balance', 'credit_limit', 'discount_percent', 'credit_days', 'postcode', 'nid', 'tin_number', 'bank_account_number', 'routing_number']:
                 if key in mutable_data and mutable_data[key] is not None:
                     mutable_data[key] = normalize_bengali_digits(mutable_data[key])
             return super().to_internal_value(mutable_data)

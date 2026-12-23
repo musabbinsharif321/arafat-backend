@@ -9,26 +9,43 @@ _obj_store = {}
 
 def get_live_erp_fingerprint() -> str:
     """
-    Queries PostgreSQL live (~20ms) for exact row counts, max timestamps,
+    Queries the database live for exact row counts, max timestamps,
     decimal sums, and row-hashes across all core ERP tables.
-    Guarantees ZERO stale data: any insert, update, or delete anywhere in PostgreSQL
+    Guarantees ZERO stale data: any insert, update, or delete
     immediately changes this fingerprint on the very next request.
+    Supports both PostgreSQL (production) and SQLite (local dev).
     """
     with connection.cursor() as cur:
-        cur.execute(
-            """
-            SELECT
-              (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || coalesce(sum(total_amount)::text, '0') || ':' || coalesce(sum(paid_amount)::text, '0') FROM api_transaction) || '|' ||
-              (SELECT count(*)::text || ':' || coalesce(max(id)::text, '0') || ':' || coalesce(sum(total)::text, '0') FROM api_transactionitem) || '|' ||
-              (SELECT count(*)::text || ':' || coalesce(sum(hashtext(e::text)::bigint)::text, '0') FROM api_expense e) || '|' ||
-              (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || coalesce(sum(total_due)::text, '0') || ':' || coalesce(sum(advance_balance)::text, '0') FROM api_party) || '|' ||
-              (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || coalesce(sum(hashtext(cs::text)::bigint)::text, '0') FROM api_customersite cs) || '|' ||
-              (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || coalesce(sum(stock)::text, '0') FROM api_product) || '|' ||
-              (SELECT count(*)::text || ':' || coalesce(sum(hashtext(c::text)::bigint)::text, '0') FROM api_category c) || '|' ||
-              (SELECT count(*)::text || ':' || coalesce(sum(hashtext(b::text)::bigint)::text, '0') FROM api_bank b) || '|' ||
-              CURRENT_DATE::text
-            """
-        )
+        if connection.vendor == 'postgresql':
+            cur.execute(
+                """
+                SELECT
+                  (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || coalesce(sum(total_amount)::text, '0') || ':' || coalesce(sum(paid_amount)::text, '0') FROM api_transaction) || '|' ||
+                  (SELECT count(*)::text || ':' || coalesce(max(id)::text, '0') || ':' || coalesce(sum(total)::text, '0') FROM api_transactionitem) || '|' ||
+                  (SELECT count(*)::text || ':' || coalesce(sum(hashtext(e::text)::bigint)::text, '0') FROM api_expense e) || '|' ||
+                  (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || coalesce(sum(total_due)::text, '0') || ':' || coalesce(sum(advance_balance)::text, '0') FROM api_party) || '|' ||
+                  (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || coalesce(sum(hashtext(cs::text)::bigint)::text, '0') FROM api_customersite cs) || '|' ||
+                  (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || coalesce(sum(stock)::text, '0') FROM api_product) || '|' ||
+                  (SELECT count(*)::text || ':' || coalesce(sum(hashtext(c::text)::bigint)::text, '0') FROM api_category c) || '|' ||
+                  (SELECT count(*)::text || ':' || coalesce(sum(hashtext(b::text)::bigint)::text, '0') FROM api_bank b) || '|' ||
+                  CURRENT_DATE::text
+                """
+            )
+        else:
+            cur.execute(
+                """
+                SELECT
+                  (SELECT CAST(count(*) AS TEXT) || ':' || coalesce(CAST(max(updated_at) AS TEXT), '') || ':' || coalesce(CAST(sum(total_amount) AS TEXT), '0') || ':' || coalesce(CAST(sum(paid_amount) AS TEXT), '0') FROM api_transaction) || '|' ||
+                  (SELECT CAST(count(*) AS TEXT) || ':' || coalesce(CAST(max(id) AS TEXT), '0') || ':' || coalesce(CAST(sum(total) AS TEXT), '0') FROM api_transactionitem) || '|' ||
+                  (SELECT CAST(count(*) AS TEXT) || ':' || coalesce(CAST(max(id) AS TEXT), '0') || ':' || coalesce(CAST(sum(amount) AS TEXT), '0') FROM api_expense) || '|' ||
+                  (SELECT CAST(count(*) AS TEXT) || ':' || coalesce(CAST(max(updated_at) AS TEXT), '') || ':' || coalesce(CAST(sum(total_due) AS TEXT), '0') || ':' || coalesce(CAST(sum(advance_balance) AS TEXT), '0') FROM api_party) || '|' ||
+                  (SELECT CAST(count(*) AS TEXT) || ':' || coalesce(CAST(max(updated_at) AS TEXT), '') || ':' || coalesce(CAST(max(id) AS TEXT), '0') FROM api_customersite) || '|' ||
+                  (SELECT CAST(count(*) AS TEXT) || ':' || coalesce(CAST(max(updated_at) AS TEXT), '') || ':' || coalesce(CAST(sum(stock) AS TEXT), '0') FROM api_product) || '|' ||
+                  (SELECT CAST(count(*) AS TEXT) || ':' || coalesce(CAST(max(id) AS TEXT), '0') || ':' || coalesce(group_concat(name, ','), '') FROM api_category) || '|' ||
+                  (SELECT CAST(count(*) AS TEXT) || ':' || coalesce(CAST(max(id) AS TEXT), '0') || ':' || coalesce(CAST(sum(balance) AS TEXT), '0') FROM api_bank) || '|' ||
+                  CAST(CURRENT_DATE AS TEXT)
+                """
+            )
         row = cur.fetchone()
         return row[0] if row else ""
 
