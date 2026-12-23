@@ -251,6 +251,7 @@ class UserProfile(models.Model):
     ROLE_CHOICES = [
         ('developer', 'ডেভেলপার (Developer - Full Access & Invoice Edit/Delete)'),
         ('admin', 'অ্যাডমিন (Admin - All Operations Except Invoice Edit/Delete)'),
+        ('manager', 'ম্যানেজার (Manager - Full Operations Except Admin Settings)'),
         ('viewer', 'ভিউয়ার (Viewer - View Only)'),
         ('customer', 'গ্রাহক (Customer Portal - Read Only)'),
         ('engineer', 'ইঞ্জিনিয়ার (Engineer Portal - Read Only)'),
@@ -274,6 +275,8 @@ class UserProfile(models.Model):
             return '🛠️ ডেভেলপার (সর্বোচ্চ ক্ষমতা)'
         elif self.role == 'admin':
             return '👑 অ্যাডমিন (ইনভয়েস এডিট/ডিলিট ব্যতীত সব ক্ষমতা)'
+        elif self.role == 'manager':
+            return '🧑‍💼 ম্যানেজার (প্রোফাইল ও বায়োমেট্রিক ব্যতীত সেটিংস সীমাবদ্ধ)'
         elif self.role in ('viewer', 'staff'):
             return '👁️ ভিউয়ার (শুধুমাত্র দেখার অনুমতি)'
         elif self.role == 'customer':

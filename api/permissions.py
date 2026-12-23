@@ -12,17 +12,30 @@ def get_user_role(user):
 
 class RoleBasedAccessPermission(permissions.BasePermission):
     """
-    3-Tier Role-Based Access Control:
+    4-Tier Role-Based Access Control:
     1. 'developer': Full unrestricted access (GET, POST, PUT, PATCH, DELETE) across all resources including invoice edit/delete.
     2. 'admin':
        - Full access across all modules (parties, products, expenses, banks, hawlats, settings, users, etc.).
        - Can create (POST), view (GET), and edit (PUT/PATCH) transactions/invoices.
        - STRICTLY FORBIDDEN from deleting (DELETE) transactions/invoices.
-    3. 'viewer':
+    3. 'manager':
+       - Same operational access as 'admin' across all ERP modules (parties, products, expenses, banks, hawlats, transactions/invoices).
+       - STRICTLY FORBIDDEN from deleting (DELETE) transactions/invoices.
+       - STRICTLY FORBIDDEN from modifying shop/admin settings (only read-only GET on settings; own profile via /auth/me/ & biometric remain allowed).
+       - No access to User Management or Backup endpoints (gated by IsAdminUserOnly).
+    4. 'viewer':
        - Read-only access (SAFE_METHODS: GET, HEAD, OPTIONS) on all resources.
        - CANNOT create (POST), edit (PUT/PATCH), or delete (DELETE) anything (View Only).
     """
     message = 'আপনার এই কাজটি করার পর্যাপ্ত অনুমতি নেই।'
+
+    def _is_settings_view(self, view):
+        view_name = getattr(view, 'basename', '') or getattr(view, '__class__', {}).__name__.lower()
+        return 'setting' in str(view_name).lower()
+
+    def _is_transaction_view(self, view):
+        view_name = getattr(view, 'basename', '') or getattr(view, '__class__', {}).__name__.lower()
+        return 'transaction' in str(view_name).lower() or getattr(view, 'is_transaction_view', False)
 
     def has_permission(self, request, view):
         # Allow OPTIONS requests freely for CORS
@@ -48,20 +61,22 @@ class RoleBasedAccessPermission(permissions.BasePermission):
                 return True
             raise PermissionDenied('ভিউয়ার হিসেবে আপনার কোনো তথ্য তৈরি, পরিবর্তন বা মুছে ফেলার অনুমতি নেই (শুধুমাত্র দেখার অনুমতি রয়েছে)।')
 
-        # 3. Admin permissions
-        if role == 'admin':
-            view_name = getattr(view, 'basename', '') or getattr(view, '__class__', {}).__name__.lower()
-            is_transaction = 'transaction' in str(view_name).lower() or getattr(view, 'is_transaction_view', False)
+        # 3. Admin & Manager permissions
+        if role in ('admin', 'manager'):
+            if role == 'manager' and self._is_settings_view(view):
+                if request.method in permissions.SAFE_METHODS:
+                    return True
+                raise PermissionDenied('ম্যানেজার হিসেবে সেটিংস পরিবর্তন করার অনুমতি নেই (শুধুমাত্র প্রোফাইল ও বায়োমেট্রিক অ্যাক্সেস রয়েছে)।')
 
-            if is_transaction:
-                # Admin CANNOT delete any invoice or transaction (Developer only)
+            if self._is_transaction_view(view):
+                # Admin & Manager CANNOT delete any invoice or transaction (Developer only)
                 if request.method == 'DELETE':
                     raise PermissionDenied('ইনভয়েস বা লেনদেন মুছে ফেলার (Delete) অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
 
-                # Admin CAN view (GET), create (POST), and edit (PUT/PATCH) invoices / transactions
+                # Admin & Manager CAN view (GET), create (POST), and edit (PUT/PATCH) invoices / transactions
                 return True
 
-            # For all other resources, Admin has full access
+            # For all other resources, Admin & Manager have full access
             return True
 
         return True
@@ -83,11 +98,13 @@ class RoleBasedAccessPermission(permissions.BasePermission):
                 return True
             raise PermissionDenied('ভিউয়ার হিসেবে আপনার কোনো তথ্য পরিবর্তন বা মুছে ফেলার অনুমতি নেই।')
 
-        if role == 'admin':
-            view_name = getattr(view, 'basename', '') or getattr(view, '__class__', {}).__name__.lower()
-            is_transaction = 'transaction' in str(view_name).lower() or getattr(view, 'is_transaction_view', False)
+        if role in ('admin', 'manager'):
+            if role == 'manager' and self._is_settings_view(view):
+                if request.method in permissions.SAFE_METHODS:
+                    return True
+                raise PermissionDenied('ম্যানেজার হিসেবে সেটিংস পরিবর্তন করার অনুমতি নেই (শুধুমাত্র প্রোফাইল ও বায়োমেট্রিক অ্যাক্সেস রয়েছে)।')
 
-            if is_transaction:
+            if self._is_transaction_view(view):
                 if request.method == 'DELETE':
                     raise PermissionDenied('ইনভয়েস বা লেনদেন মুছে ফেলার (Delete) অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
                 return True

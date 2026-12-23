@@ -1629,14 +1629,14 @@ class TransactionViewSet(viewsets.ModelViewSet):
 
     def update(self, request, *args, **kwargs):
         role = get_user_role(request.user)
-        if role not in ['admin', 'developer']:
-            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) ও ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+        if role not in ['admin', 'manager', 'developer']:
+            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন, ম্যানেজার ও ডেভেলপারের রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
         return super().update(request, *args, **kwargs)
 
     def partial_update(self, request, *args, **kwargs):
         role = get_user_role(request.user)
-        if role not in ['admin', 'developer']:
-            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) ও ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+        if role not in ['admin', 'manager', 'developer']:
+            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন, ম্যানেজার ও ডেভেলপারের রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
         return super().partial_update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
@@ -1648,8 +1648,8 @@ class TransactionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
         role = get_user_role(request.user)
-        if role not in ['admin', 'developer']:
-            return Response({'detail': 'ইনভয়েস অনুমোদন (Approve) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) বা ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+        if role not in ['admin', 'manager', 'developer']:
+            return Response({'detail': 'ইনভয়েস অনুমোদন (Approve) করার অনুমতি শুধুমাত্র অ্যাডমিন, ম্যানেজার বা ডেভেলপারের রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
         
         instance = self.get_object()
         if instance.status in ['completed', 'approved']:
@@ -2091,12 +2091,18 @@ class LogoutView(APIView):
 
 class UserManagementViewSet(viewsets.ModelViewSet):
     """
-    Admin-only endpoint for managing Dokan ERP users (Admin, Viewer, Developer).
+    Admin-only endpoint for managing Dokan ERP users (Admin, Manager, Viewer, Developer).
+    Excludes portal-only accounts (Customer / Engineer), which are managed via Party/Portal flows.
     Allows giving Gmail access, revoking access (is_active), and assigning specific roles.
     """
     queryset = User.objects.all().order_by('-date_joined')
     serializer_class = UserSerializer
     permission_classes = [IsAdminUserOnly]
+
+    def get_queryset(self):
+        return User.objects.exclude(
+            profile__role__in=['customer', 'engineer']
+        ).order_by('-date_joined')
 
     def create(self, request, *args, **kwargs):
         email = request.data.get('email', '').strip().lower()
@@ -2988,7 +2994,7 @@ class PortalWithdrawRequestView(APIView):
                 'requests': [self._serialize(r) for r in items],
             })
 
-        if role in ('developer', 'admin', 'viewer', 'staff'):
+        if role in ('developer', 'admin', 'manager', 'viewer', 'staff'):
             qs = EngineerWithdrawRequest.objects.select_related('party').all()
             if pk is not None:
                 obj = qs.filter(id=pk).first()
@@ -3085,8 +3091,8 @@ class PortalWithdrawRequestView(APIView):
 
     def patch(self, request, pk=None):
         role = get_user_role(request.user)
-        if role not in ('developer', 'admin'):
-            return Response({'detail': 'এই অ্যাকশনের অনুমতি শুধুমাত্র অ্যাডমিন/ডেভেলপারের রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+        if role not in ('developer', 'admin', 'manager'):
+            return Response({'detail': 'এই অ্যাকশনের অনুমতি শুধুমাত্র অ্যাডমিন/ম্যানেজার/ডেভেলপারের রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
 
         obj = EngineerWithdrawRequest.objects.select_related('party').filter(id=pk).first()
         if not obj:
