@@ -1402,8 +1402,8 @@ class BankViewSet(viewsets.ModelViewSet):
                 if any(k in raw_n for k in ('isLaborExpense', 'isShippingExpense', '[লেবার খরচ পরিশোধ', 'গাড়ি ভাড়া পরিশোধ]')):
                     continue
 
-            # For standalone cheque inflow, only include if cleared
-            if is_inflow and pm in ('cheque', 'check') and tx['cheque_status'] != 'cleared':
+            # Un-cleared cheques do not affect bank balance (both inflow & outflow)
+            if pm in ('cheque', 'check') and tx['cheque_status'] and str(tx['cheque_status']).lower() != 'cleared':
                 continue
 
             if not _matches_bank_for_tx(tx['bank_account_id'], meta, tx['cheque_bank'], is_inflow):
@@ -1497,13 +1497,17 @@ class BankViewSet(viewsets.ModelViewSet):
         in_count = sum(1 for e in entries if e['direction'] == 'in')
         out_count = sum(1 for e in entries if e['direction'] == 'out')
 
+        opening_bal = float(bank.balance or 0)
+        live_bal = round(opening_bal + total_in - total_out, 2)
+
         return Response({
             'bank': {
                 'id': bank.id,
                 'name': bank.name,
                 'account_number': bank.account_number or '',
                 'branch': bank.branch or '',
-                'balance': float(bank.balance or 0),
+                'opening_balance': round(opening_bal, 2),
+                'balance': live_bal,
             },
             'summary': {
                 'total_in': round(total_in, 2),
@@ -2897,6 +2901,27 @@ class PortalMeView(APIView):
                 note_meta = self._parse_json_meta(party.note)
                 rod_rate = self._to_float(note_meta.get('rodCommissionRate'))
                 cement_rate = self._to_float(note_meta.get('cementCommissionRate'))
+                raw_rules = note_meta.get('commissionRules')
+                commission_rules = []
+                if isinstance(raw_rules, list):
+                    for idx, rule in enumerate(raw_rules):
+                        if not isinstance(rule, dict):
+                            continue
+                        p_type = str(rule.get('productType') or '').strip().lower()
+                        if p_type not in ('rod', 'cement'):
+                            continue
+                        brand = str(rule.get('brand') or '').strip()
+                        category = str(rule.get('category') or '').strip()
+                        r_val = self._to_float(rule.get('rate'))
+                        if not brand and not category:
+                            continue
+                        commission_rules.append({
+                            'id': str(rule.get('id') or f'rule-{idx}'),
+                            'productType': p_type,
+                            'brand': brand,
+                            'category': category,
+                            'rate': r_val,
+                        })
 
                 sales_qs = (
                     Transaction.objects.filter(transaction_type='sale')
@@ -2927,8 +2952,45 @@ class PortalMeView(APIView):
                     r_rate = self._to_float(meta.get('engineerRodRate'))
                     c_bag = self._to_float(meta.get('engineerCementBags'))
                     c_rate = self._to_float(meta.get('engineerCementRate'))
+
+                    raw_breakdown = meta.get('engineerCommissionBreakdown')
+                    commission_breakdown = []
+                    if isinstance(raw_breakdown, list):
+                        for b_idx, item in enumerate(raw_breakdown):
+                            if not isinstance(item, dict):
+                                continue
+                            b_type = str(item.get('productType') or '').strip().lower()
+                            if b_type not in ('rod', 'cement'):
+                                continue
+                            b_brand = str(item.get('brand') or '').strip()
+                            b_cat = str(item.get('category') or '').strip()
+                            b_qty = self._to_float(item.get('quantity'))
+                            b_rate = self._to_float(item.get('rate'))
+                            b_amt = self._to_float(item.get('amount'))
+                            if b_amt <= 0 and b_qty > 0 and b_rate > 0:
+                                b_amt = round(b_qty * b_rate, 2)
+                            b_unit = str(item.get('unit') or ('কেজি' if b_type == 'rod' else 'বস্তা')).strip()
+                            b_label = str(item.get('label') or '').strip()
+                            if not b_label:
+                                parts = [p for p in [b_brand, f'({b_cat})' if b_cat else ''] if p]
+                                b_label = ' '.join(parts) or ('রড' if b_type == 'rod' else 'সিমেন্ট')
+                            commission_breakdown.append({
+                                'key': str(item.get('key') or f'b-{b_idx}'),
+                                'productType': b_type,
+                                'brand': b_brand,
+                                'category': b_cat,
+                                'label': b_label,
+                                'quantity': round(b_qty, 2),
+                                'unit': b_unit,
+                                'rate': b_rate,
+                                'amount': round(b_amt, 2),
+                            })
+
                     if comm <= 0:
-                        comm = round((r_kg * r_rate) + (c_bag * c_rate), 2)
+                        if commission_breakdown:
+                            comm = round(sum(item['amount'] for item in commission_breakdown), 2)
+                        else:
+                            comm = round((r_kg * r_rate) + (c_bag * c_rate), 2)
 
                     total_earned = round(total_earned + comm, 2)
                     total_rod_kg = round(total_rod_kg + r_kg, 2)
@@ -2973,6 +3035,7 @@ class PortalMeView(APIView):
                         'cement_bags': c_bag,
                         'cement_rate': c_rate,
                         'commission': comm,
+                        'commission_breakdown': commission_breakdown,
                     })
 
                 payout_qs = (
@@ -3016,6 +3079,7 @@ class PortalMeView(APIView):
                     'summary': {
                         'rod_commission_rate': rod_rate,
                         'cement_commission_rate': cement_rate,
+                        'commission_rules': commission_rules,
                         'total_commission_earned': round(total_earned, 2),
                         'total_commission_paid': round(total_paid, 2),
                         'commission_due': round(total_earned - total_paid, 2),

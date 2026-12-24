@@ -179,6 +179,25 @@ class BankSerializer(serializers.ModelSerializer):
         model = Bank
         fields = '__all__'
 
+    def to_representation(self, instance):
+        rep = super().to_representation(instance)
+        summary_map = get_banks_live_summary()
+        info = summary_map.get(instance.id)
+        opening = float(instance.balance or 0)
+        if info:
+            rep['opening_balance'] = round(float(info['opening_balance']), 2)
+            rep['total_in'] = round(float(info['total_in']), 2)
+            rep['total_out'] = round(float(info['total_out']), 2)
+            rep['current_balance'] = round(float(info['current_balance']), 2)
+            rep['balance'] = round(float(info['current_balance']), 2)
+        else:
+            rep['opening_balance'] = round(opening, 2)
+            rep['total_in'] = 0.0
+            rep['total_out'] = 0.0
+            rep['current_balance'] = round(opening, 2)
+            rep['balance'] = round(opening, 2)
+        return rep
+
 class RoundedDecimalField(serializers.DecimalField):
     def to_internal_value(self, data):
         if data is None or data == '':
@@ -397,6 +416,227 @@ def find_or_create_product_for_purchase(item_name, unit, price, brand_param=None
         stock=0.00
     )
     return new_prod
+
+
+def get_banks_live_summary(exclude_tx_id=None, exclude_expense_id=None):
+    if exclude_tx_id is None and exclude_expense_id is None:
+        from .live_speed import get_or_compute_live_obj
+        return get_or_compute_live_obj('banks_live_summary', compute_banks_live_summary)
+    return compute_banks_live_summary(exclude_tx_id=exclude_tx_id, exclude_expense_id=exclude_expense_id)
+
+
+def compute_banks_live_summary(exclude_tx_id=None, exclude_expense_id=None):
+    """
+    Single source of truth for per-bank live balances:
+      current_balance = opening_balance (Bank.balance) + matched IN - matched OUT
+    Covers sales, payments, loans, purchases, sale returns, internal transfers, and expenses.
+    """
+    import json
+    from .models import Transaction, Expense, Bank
+
+    banks = list(Bank.objects.all())
+    summary = {}
+    bank_matchers = []
+    for b in banks:
+        opening = Decimal(str(b.balance or 0))
+        summary[b.id] = {
+            'opening_balance': opening,
+            'total_in': Decimal('0.00'),
+            'total_out': Decimal('0.00'),
+            'current_balance': opening,
+        }
+        bank_matchers.append({
+            'id': b.id,
+            'id_str': str(b.id),
+            'name_l': (b.name or '').strip().lower(),
+            'alt_l': (b.bank_name or '').strip().lower(),
+            'acc_l': (b.account_number or '').strip().lower(),
+        })
+
+    if not bank_matchers:
+        return summary
+
+    def _name_matches_bank(bm, raw_val):
+        if not raw_val:
+            return False
+        s = str(raw_val).strip().lower()
+        if not s:
+            return False
+        acc_l = bm['acc_l']
+        name_l = bm['name_l']
+        alt_l = bm['alt_l']
+        if acc_l and len(acc_l) >= 4 and acc_l in s:
+            return True
+        base = s.split(' (')[0].split(' - ')[0].strip()
+        if name_l and (s == name_l or base == name_l):
+            return True
+        if alt_l and (s == alt_l or base == alt_l):
+            return True
+        if name_l and acc_l and (s == f"{name_l} ({acc_l})" or s == f"{name_l} - {acc_l}"):
+            return True
+        return False
+
+    def _find_bank_id(tx_bank_id, meta, cheque_bank, is_inflow):
+        # 1. Explicit ForeignKey takes highest priority
+        if tx_bank_id is not None and tx_bank_id in summary:
+            return tx_bank_id
+        # 2. Explicit metadata bank ID
+        meta_bid = meta.get('bankId') or meta.get('bank_id') or meta.get('bankAccountId') or meta.get('bank_account_id')
+        if meta_bid not in (None, ''):
+            s_bid = str(meta_bid).strip()
+            if s_bid.isdigit() and int(s_bid) in summary:
+                return int(s_bid)
+        # 3. Shop-bank name fields
+        shop_candidates = (
+            [meta.get('receiverShopBank'), meta.get('selectedShopBank')]
+            if is_inflow
+            else [meta.get('selectedShopBank'), meta.get('receiverShopBank')]
+        )
+        non_empty_shop = [c for c in shop_candidates if c and str(c).strip()]
+        if non_empty_shop:
+            for bm in bank_matchers:
+                if any(_name_matches_bank(bm, c) for c in non_empty_shop):
+                    return bm['id']
+            return None
+        # 4. Fallback to bankName / cheque_bank
+        for fallback in [meta.get('bankName'), cheque_bank]:
+            if fallback and str(fallback).strip():
+                for bm in bank_matchers:
+                    if _name_matches_bank(bm, fallback):
+                        return bm['id']
+        return None
+
+    def _find_transfer_bank_id(raw_id, raw_name):
+        if raw_id not in (None, ''):
+            s_id = str(raw_id).strip()
+            if s_id.isdigit() and int(s_id) in summary:
+                return int(s_id)
+        if raw_name:
+            for bm in bank_matchers:
+                if _name_matches_bank(bm, raw_name):
+                    return bm['id']
+        return None
+
+    bank_pm_set = {'bank', 'banktobank', 'bank_to_bank', 'mobile_banking', 'mobile', 'bkash', 'nagad', 'rocket', 'cheque', 'check'}
+
+    tx_qs = (
+        Transaction.objects
+        .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+        .exclude(notes__contains='isHistoricalLedger')
+    )
+    if exclude_tx_id:
+        tx_qs = tx_qs.exclude(id=exclude_tx_id)
+
+    tx_rows = tx_qs.values_list(
+        'transaction_type', 'payment_method', 'paid_amount', 'total_amount',
+        'bank_account_id', 'cheque_bank', 'cheque_status', 'notes'
+    )
+
+    for tx_type_raw, pm_raw, paid_raw, total_raw, tx_bank_id, cheque_bank, chq_status, notes_raw in tx_rows:
+        notes_str = notes_raw or ''
+        meta = {}
+        if notes_str.strip().startswith('{'):
+            try:
+                meta = json.loads(notes_str.split('\n')[0])
+            except Exception:
+                meta = {}
+
+        paid = Decimal(str(paid_raw or 0))
+        total = Decimal(str(total_raw or 0))
+        tx_type = (tx_type_raw or '').lower()
+        pm = (pm_raw or 'cash').lower()
+
+        # A. Internal Balance Transfers
+        is_transfer = bool(meta.get('isTransfer')) or ('ব্যালেন্স ট্রান্সফার' in notes_str)
+        if is_transfer:
+            amt = paid if paid > 0 else total
+            if amt <= 0:
+                continue
+            t_type = meta.get('transferType', '')
+            src_bid = _find_transfer_bank_id(meta.get('sourceBankId'), meta.get('sourceBankName'))
+            tgt_bid = _find_transfer_bank_id(meta.get('targetBankId'), meta.get('targetBankName'))
+            if t_type == 'bank_to_cash' and src_bid in summary:
+                summary[src_bid]['total_out'] += amt
+            elif t_type == 'cash_to_bank' and tgt_bid in summary:
+                summary[tgt_bid]['total_in'] += amt
+            elif t_type == 'bank_to_bank':
+                if src_bid in summary:
+                    summary[src_bid]['total_out'] += amt
+                if tgt_bid in summary:
+                    summary[tgt_bid]['total_in'] += amt
+            continue
+
+        if paid <= 0:
+            continue
+
+        # Exclude duplicate labor/shipping payment_out records (already counted in Expense table)
+        if tx_type == 'payment_out' and (
+            'isLaborExpense' in notes_str
+            or 'isShippingExpense' in notes_str
+            or '[লেবার খরচ পরিশোধ' in notes_str
+            or 'গাড়ি ভাড়া পরিশোধ]' in notes_str
+        ):
+            continue
+
+        pm_meta_l = str(meta.get('paymentMethodName') or '').strip().lower()
+        is_bank_pm = (
+            pm in bank_pm_set
+            or pm_meta_l in bank_pm_set
+            or 'bank' in pm
+            or 'bank' in pm_meta_l
+            or (tx_bank_id is not None and tx_bank_id in summary)
+        )
+        if not is_bank_pm:
+            continue
+
+        # Un-cleared cheques do not affect bank balance yet
+        if pm in ('cheque', 'check') and chq_status and str(chq_status).lower() != 'cleared':
+            continue
+
+        is_inflow = tx_type in ('sale', 'payment_in', 'loan_in', 'purchase_return')
+        is_outflow = tx_type in ('purchase', 'payment_out', 'sale_return')
+        if not is_inflow and not is_outflow:
+            continue
+
+        matched_bid = _find_bank_id(tx_bank_id, meta, cheque_bank, is_inflow)
+        if matched_bid in summary:
+            if is_inflow:
+                summary[matched_bid]['total_in'] += paid
+            else:
+                summary[matched_bid]['total_out'] += paid
+
+    # B. Expenses paid via Bank
+    exp_qs = Expense.objects.all()
+    if exclude_expense_id:
+        exp_qs = exp_qs.exclude(id=exclude_expense_id)
+
+    for exp_pm_raw, exp_amt_raw, exp_bank_id, exp_notes_raw in exp_qs.values_list('payment_method', 'amount', 'bank_account_id', 'notes'):
+        amt = Decimal(str(exp_amt_raw or 0))
+        if amt <= 0:
+            continue
+        exp_pm = (exp_pm_raw or 'cash').lower()
+        is_exp_bank = (
+            exp_pm in bank_pm_set
+            or 'bank' in exp_pm
+            or (exp_bank_id is not None and exp_bank_id in summary)
+        )
+        if not is_exp_bank:
+            continue
+        exp_meta = {}
+        exp_notes_str = exp_notes_raw or ''
+        if exp_notes_str.strip().startswith('{'):
+            try:
+                exp_meta = json.loads(exp_notes_str.split('\n')[0])
+            except Exception:
+                exp_meta = {}
+        matched_bid = _find_bank_id(exp_bank_id, exp_meta, '', False)
+        if matched_bid in summary:
+            summary[matched_bid]['total_out'] += amt
+
+    for bid, info in summary.items():
+        info['current_balance'] = info['opening_balance'] + info['total_in'] - info['total_out']
+
+    return summary
 
 
 def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
@@ -619,16 +859,9 @@ def _compute_available_balances(exclude_tx_id=None, exclude_expense_id=None):
     )
     cash_balance = cash_in - cash_out
 
-    # Exclude internal balance transfers and duplicate labor/shipping expenses from bank_out
-    bank_p_out_qs = filtered_p_out_qs.exclude(notes__contains='isTransfer').exclude(notes__contains='ব্যালেন্স ট্রান্সফার').exclude(party_name__contains='➔').exclude(notes__contains='isLaborExpense').exclude(notes__contains='isShippingExpense').exclude(notes__contains='[লেবার খরচ পরিশোধ').exclude(notes__contains='গাড়ি ভাড়া পরিশোধ]')
-    bank_out = (
-        (purchases_qs.filter(payment_method__in=bank_methods).aggregate(tot=Sum('paid_amount'))['tot'] or Decimal('0.00')) +
-        sale_return_bank_out +
-        (bank_p_out_qs.filter(payment_method__in=bank_methods).aggregate(tot=Sum('paid_amount'))['tot'] or Decimal('0.00')) +
-        (filtered_exp_qs.filter(payment_method__in=bank_methods).aggregate(tot=Sum('amount'))['tot'] or Decimal('0.00'))
-    )
-    banks_initial = Bank.objects.aggregate(tot=Sum('balance'))['tot'] or Decimal('0.00')
-    bank_balance = banks_initial + bank_in - bank_out
+    # Unified live bank balance = exact sum of all active banks' live current_balance
+    bank_summary = get_banks_live_summary(exclude_tx_id=exclude_tx_id, exclude_expense_id=exclude_expense_id)
+    bank_balance = sum((info['current_balance'] for info in bank_summary.values()), Decimal('0.00'))
 
     return cash_balance, bank_balance
 
@@ -1130,8 +1363,9 @@ class TransactionSerializer(serializers.ModelSerializer):
                 except Exception:
                     meta = {}
 
-            is_bank_to_bank = 'banktobank' in pay_method or meta.get('paymentMethodName') == 'BankToBank' or 'bank_to_bank' in str(meta).lower()
-            is_cheque = any(c in pay_method for c in ['cheque', 'check']) or meta.get('paymentMethodName') == 'Cheque'
+            pm_name_l = str(meta.get('paymentMethodName') or '').strip().lower()
+            is_bank_payment = 'bank' in pay_method or 'bank' in pm_name_l or 'bank_to_bank' in str(meta).lower()
+            is_cheque = any(c in pay_method for c in ['cheque', 'check']) or pm_name_l in ('cheque', 'check')
 
             ship_payer = meta.get('shippingPayer', 'shop')
             labor_payer = meta.get('laborPayer', 'shop')
@@ -1139,10 +1373,8 @@ class TransactionSerializer(serializers.ModelSerializer):
             lab_paid = Decimal(str(meta.get('laborPaidAmount') or (meta.get('laborCost') if meta.get('laborStatus') == 'paid' else 0) or 0)) if labor_payer != 'supplier' else Decimal('0.00')
             extra_cash_expenses = ship_paid + lab_paid
 
-            # Compute how much cash/bank was ALREADY deducted by this existing active transaction
-            old_bank_out = Decimal('0.00')
+            # Compute how much cash was ALREADY deducted by this existing active transaction
             old_cash_out = Decimal('0.00')
-            old_bank_key = ''
             if self.instance and self.instance.status not in ['pending', 'draft', 'cancelled', 'rejected']:
                 old_meta = {}
                 if self.instance.notes and self.instance.notes.strip().startswith('{'):
@@ -1151,21 +1383,20 @@ class TransactionSerializer(serializers.ModelSerializer):
                     except Exception:
                         old_meta = {}
                 old_pm = (self.instance.payment_method or 'cash').lower()
+                old_pm_name_l = str(old_meta.get('paymentMethodName') or '').strip().lower()
                 old_is_bank = (
-                    'banktobank' in old_pm
-                    or old_meta.get('paymentMethodName') == 'BankToBank'
+                    'bank' in old_pm
+                    or 'bank' in old_pm_name_l
                     or 'bank_to_bank' in str(old_meta).lower()
                     or any(c in old_pm for c in ['cheque', 'check'])
-                    or old_meta.get('paymentMethodName') == 'Cheque'
+                    or old_pm_name_l in ('cheque', 'check')
                 )
                 old_paid_val = Decimal(str(self.instance.paid_amount or 0))
                 old_s_payer = old_meta.get('shippingPayer', 'shop')
                 old_l_payer = old_meta.get('laborPayer', 'shop')
                 old_s_paid = Decimal(str(old_meta.get('shippingPaidAmount') or (old_meta.get('shippingCost') if old_meta.get('shippingStatus') == 'paid' else 0) or 0)) if old_s_payer != 'supplier' else Decimal('0.00')
                 old_l_paid = Decimal(str(old_meta.get('laborPaidAmount') or (old_meta.get('laborCost') if old_meta.get('laborStatus') == 'paid' else 0) or 0)) if old_l_payer != 'supplier' else Decimal('0.00')
-                old_bank_key = str(old_meta.get('bankId') or old_meta.get('bank_id') or old_meta.get('selectedShopBank') or old_meta.get('bankName') or old_meta.get('chequeBank') or '').strip().lower()
                 if old_is_bank:
-                    old_bank_out = old_paid_val
                     old_cash_out = old_s_paid + old_l_paid
                 else:
                     old_cash_out = old_paid_val + old_s_paid + old_l_paid
@@ -1173,23 +1404,22 @@ class TransactionSerializer(serializers.ModelSerializer):
             # Current available balances (already reflects any active existing transactions & drawer Expenses)
             curr_cash_bal, curr_bank_bal = get_available_balances()
 
-            if is_bank_to_bank or is_cheque:
-                target_bank = None
+            if is_bank_payment or is_cheque:
+                target_bank = attrs.get('bank_account') or (self.instance.bank_account if self.instance else None)
                 bank_id = meta.get('bankId') or meta.get('bank_id')
                 bank_name = meta.get('selectedShopBank') or meta.get('bankName') or meta.get('chequeBank')
-                new_bank_key = str(bank_id or bank_name or '').strip().lower()
-                if bank_id and str(bank_id).isdigit():
+                if not target_bank and bank_id and str(bank_id).isdigit():
                     target_bank = Bank.objects.filter(id=int(bank_id)).first()
-                elif bank_name:
+                elif not target_bank and bank_name:
                     clean_bn = str(bank_name).split(' - ')[0].split(' (')[0].strip()
                     target_bank = Bank.objects.filter(name__icontains=clean_bn).first()
 
-                avail_balance = target_bank.balance if target_bank else curr_bank_bal
+                live_banks = get_banks_live_summary(exclude_tx_id=exclude_id)
+                avail_balance = live_banks[target_bank.id]['current_balance'] if (target_bank and target_bank.id in live_banks) else (target_bank.balance if target_bank else curr_bank_bal)
                 bank_label = f"'{target_bank.name}'" if target_bank else "ব্যাংক"
-                net_bank_needed = paid_amt - (old_bank_out if new_bank_key == old_bank_key else Decimal('0.00'))
-                if net_bank_needed > Decimal('0.00') and net_bank_needed > avail_balance:
+                if paid_amt > Decimal('0.00') and paid_amt > avail_balance:
                     raise serializers.ValidationError({
-                        'paid_amount': f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (নির্বাচিত {bank_label} একাউন্ট ব্যালেন্স: ৳ {avail_balance:,.2f}, অতিরিক্ত পেমেন্ট দিতে চাচ্ছেন: ৳ {net_bank_needed:,.2f})। অনুগ্রহ করে আগে এই ব্যাংক একাউন্টে ব্যালেন্স জমা করুন অথবা বাকি চালান হিসেবে কাটুন।"
+                        'paid_amount': f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (নির্বাচিত {bank_label} একাউন্ট ব্যালেন্স: ৳ {avail_balance:,.2f}, পেমেন্ট দিতে চাচ্ছেন: ৳ {paid_amt:,.2f})। অনুগ্রহ করে আগে এই ব্যাংক একাউন্টে ব্যালেন্স জমা করুন অথবা বাকি চালান হিসেবে কাটুন।"
                     })
 
                 net_cash_needed = extra_cash_expenses - old_cash_out
@@ -1508,7 +1738,8 @@ class ExpenseSerializer(serializers.ModelSerializer):
                 if is_bank:
                     target_bank = attrs.get('bank_account') or (self.instance.bank_account if self.instance else None)
                     if target_bank:
-                        target_bank_bal = target_bank.balance
+                        live_banks = get_banks_live_summary(exclude_expense_id=exclude_id)
+                        target_bank_bal = live_banks[target_bank.id]['current_balance'] if target_bank.id in live_banks else target_bank.balance
                         if amt > target_bank_bal:
                             raise serializers.ValidationError({
                                 'amount': f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (নির্বাচিত '{target_bank.name}' একাউন্ট ব্যালেন্স: ৳ {target_bank_bal:,.2f}, খরচ দিতে চাচ্ছেন: ৳ {amt:,.2f})। অনুগ্রহ করে আগে এই ব্যাংক একাউন্টে ব্যালেন্স জমা করুন।"
