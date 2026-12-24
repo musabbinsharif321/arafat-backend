@@ -1199,6 +1199,323 @@ class BankViewSet(viewsets.ModelViewSet):
     serializer_class = BankSerializer
     permission_classes = [RoleBasedAccessPermission]
 
+    @action(detail=True, methods=['get'], url_path='history')
+    def history(self, request, pk=None):
+        """Return chronological IN/OUT transaction & expense history for a specific bank account."""
+        bank = self.get_object()
+        bank_id_str = str(bank.id)
+        bank_name_l = (bank.name or '').strip().lower()
+        bank_alt_l = (bank.bank_name or '').strip().lower()
+        bank_acc_l = (bank.account_number or '').strip().lower()
+
+        def _name_matches(raw_val):
+            if not raw_val:
+                return False
+            s = str(raw_val).strip().lower()
+            if not s:
+                return False
+            if bank_acc_l and len(bank_acc_l) >= 4 and bank_acc_l in s:
+                return True
+            base = s.split(' (')[0].split(' - ')[0].strip()
+            if bank_name_l and (s == bank_name_l or base == bank_name_l):
+                return True
+            if bank_alt_l and (s == bank_alt_l or base == bank_alt_l):
+                return True
+            if bank_name_l and bank_acc_l and (
+                s == f"{bank_name_l} ({bank_acc_l})" or s == f"{bank_name_l} - {bank_acc_l}"
+            ):
+                return True
+            return False
+
+        def _parse_notes(raw_notes):
+            meta = {}
+            clean_note = ''
+            if not raw_notes:
+                return meta, clean_note
+            lines = str(raw_notes).split('\n')
+            first = lines[0].strip()
+            if first.startswith('{'):
+                try:
+                    meta = json.loads(first)
+                except Exception:
+                    meta = {}
+                rest = '\n'.join(lines[1:]).strip()
+                clean_note = str(meta.get('userNote') or '').strip() or rest
+            else:
+                clean_note = str(raw_notes).strip()
+            return meta, clean_note
+
+        def _matches_bank_for_tx(tx_bank_id, meta, cheque_bank, is_inflow):
+            # 1. Explicit ForeignKey takes highest priority
+            if tx_bank_id is not None:
+                return tx_bank_id == bank.id
+
+            # 2. Explicit metadata bank ID takes next priority
+            meta_bid = meta.get('bankId') or meta.get('bank_id') or meta.get('bankAccountId') or meta.get('bank_account_id')
+            if meta_bid not in (None, ''):
+                return str(meta_bid).strip() == bank_id_str
+
+            # 3. Shop-bank name fields
+            if is_inflow:
+                shop_candidates = [meta.get('receiverShopBank'), meta.get('selectedShopBank')]
+            else:
+                shop_candidates = [meta.get('selectedShopBank'), meta.get('receiverShopBank')]
+
+            non_empty_shop = [c for c in shop_candidates if c and str(c).strip()]
+            if non_empty_shop:
+                return any(_name_matches(c) for c in non_empty_shop)
+
+            # 4. Fallback to bankName / cheque_bank
+            for fallback in [meta.get('bankName'), cheque_bank]:
+                if _name_matches(fallback):
+                    return True
+            return False
+
+        bank_pm_set = {'bank', 'banktobank', 'bank_to_bank', 'mobile_banking', 'mobile', 'bkash', 'nagad', 'rocket', 'cheque', 'check'}
+        entries = []
+
+        # 1. Transactions
+        tx_qs = (
+            Transaction.objects
+            .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+            .exclude(notes__contains='isHistoricalLedger')
+            .order_by('-created_at', '-id')
+            .values(
+                'id', 'invoice_no', 'party_name', 'transaction_type', 'total_amount',
+                'paid_amount', 'payment_method', 'bank_account_id', 'cheque_number',
+                'cheque_bank', 'cheque_status', 'notes', 'created_at'
+            )
+        )
+
+        for tx in tx_qs:
+            meta, clean_note = _parse_notes(tx['notes'])
+            paid = float(tx['paid_amount'] or 0)
+            total = float(tx['total_amount'] or 0)
+            amount = paid if paid > 0 else total
+            if amount <= 0:
+                continue
+
+            tx_type = (tx['transaction_type'] or '').lower()
+            pm = (tx['payment_method'] or 'cash').lower()
+            dt_iso = tx['created_at'].isoformat() if tx['created_at'] else ''
+            ref_no = (
+                tx['invoice_no']
+                or meta.get('refNo')
+                or meta.get('referenceNo')
+                or meta.get('transactionRef')
+                or tx['cheque_number']
+                or meta.get('chequeNo')
+                or ''
+            )
+
+            # A. Internal Balance Transfers
+            is_transfer = bool(meta.get('isTransfer')) or ('ব্যালেন্স ট্রান্সফার' in (tx['notes'] or ''))
+            if is_transfer:
+                t_type = meta.get('transferType', '')
+                src_id = meta.get('sourceBankId')
+                src_name = meta.get('sourceBankName')
+                tgt_id = meta.get('targetBankId')
+                tgt_name = meta.get('targetBankName')
+
+                src_match = (src_id is not None and str(src_id) == bank_id_str) or _name_matches(src_name)
+                tgt_match = (tgt_id is not None and str(tgt_id) == bank_id_str) or _name_matches(tgt_name)
+
+                if t_type == 'bank_to_cash' and src_match:
+                    entries.append({
+                        'id': f"tx_{tx['id']}_out",
+                        'source': 'transfer',
+                        'date': dt_iso,
+                        'direction': 'out',
+                        'amount': amount,
+                        'type_label': 'ব্যাংক ➔ ক্যাশ উত্তোলন',
+                        'party_name': tx['party_name'] or f"{bank.name} ➔ ক্যাশ বাক্স",
+                        'reference': str(ref_no),
+                        'payment_method': 'ট্রান্সফার',
+                        'note': clean_note,
+                    })
+                elif t_type == 'cash_to_bank' and tgt_match:
+                    entries.append({
+                        'id': f"tx_{tx['id']}_in",
+                        'source': 'transfer',
+                        'date': dt_iso,
+                        'direction': 'in',
+                        'amount': amount,
+                        'type_label': 'ক্যাশ ➔ ব্যাংক জমা',
+                        'party_name': tx['party_name'] or f"ক্যাশ বাক্স ➔ {bank.name}",
+                        'reference': str(ref_no),
+                        'payment_method': 'ট্রান্সফার',
+                        'note': clean_note,
+                    })
+                elif t_type == 'bank_to_bank':
+                    if src_match:
+                        entries.append({
+                            'id': f"tx_{tx['id']}_out",
+                            'source': 'transfer',
+                            'date': dt_iso,
+                            'direction': 'out',
+                            'amount': amount,
+                            'type_label': 'ব্যাংক ➔ ব্যাংক ট্রান্সফার',
+                            'party_name': tx['party_name'] or f"{bank.name} ➔ {tgt_name or 'অন্য ব্যাংক'}",
+                            'reference': str(ref_no),
+                            'payment_method': 'ব্যাংক ট্রান্সফার',
+                            'note': clean_note,
+                        })
+                    elif tgt_match:
+                        entries.append({
+                            'id': f"tx_{tx['id']}_in",
+                            'source': 'transfer',
+                            'date': dt_iso,
+                            'direction': 'in',
+                            'amount': amount,
+                            'type_label': 'ব্যাংক ➔ ব্যাংক প্রাপ্তি',
+                            'party_name': tx['party_name'] or f"{src_name or 'অন্য ব্যাংক'} ➔ {bank.name}",
+                            'reference': str(ref_no),
+                            'payment_method': 'ব্যাংক ট্রান্সফার',
+                            'note': clean_note,
+                        })
+                continue
+
+            # B. Regular Transactions
+            if paid <= 0:
+                continue
+
+            # Must be bank/cheque/mobile_banking OR explicitly linked to bank_account
+            pm_meta_l = str(meta.get('paymentMethodName') or '').strip().lower()
+            is_bank_pm = (
+                pm in bank_pm_set
+                or pm_meta_l in bank_pm_set
+                or 'bank' in pm
+                or 'bank' in pm_meta_l
+                or tx['bank_account_id'] == bank.id
+            )
+            if not is_bank_pm:
+                continue
+
+            is_inflow = tx_type in ('sale', 'payment_in', 'loan_in', 'purchase_return')
+            is_outflow = tx_type in ('purchase', 'payment_out', 'sale_return')
+            if not is_inflow and not is_outflow:
+                continue
+
+            # Skip duplicate labor/shipping payment_out records (tracked in Expense)
+            if tx_type == 'payment_out':
+                raw_n = tx['notes'] or ''
+                if any(k in raw_n for k in ('isLaborExpense', 'isShippingExpense', '[লেবার খরচ পরিশোধ', 'গাড়ি ভাড়া পরিশোধ]')):
+                    continue
+
+            # For standalone cheque inflow, only include if cleared
+            if is_inflow and pm in ('cheque', 'check') and tx['cheque_status'] != 'cleared':
+                continue
+
+            if not _matches_bank_for_tx(tx['bank_account_id'], meta, tx['cheque_bank'], is_inflow):
+                continue
+
+            type_labels = {
+                'sale': 'বিক্রয় জমা',
+                'payment_in': 'টাকা গ্রহণ (জমা)',
+                'loan_in': 'লোন গ্রহণ',
+                'purchase_return': 'ক্রয় রিটার্ন (ফেরত)',
+                'purchase': 'ক্রয় পরিশোধ',
+                'payment_out': 'টাকা প্রদান',
+                'sale_return': 'বিক্রয় রিটার্ন (ফেরত)',
+            }
+            pm_labels = {
+                'bank': 'ব্যাংক',
+                'mobile_banking': 'মোবাইল ব্যাংকিং',
+                'cheque': 'চেক',
+                'split': 'স্প্লিট',
+            }
+
+            entries.append({
+                'id': f"tx_{tx['id']}",
+                'source': 'transaction',
+                'date': dt_iso,
+                'direction': 'in' if is_inflow else 'out',
+                'amount': paid,
+                'type_label': type_labels.get(tx_type, tx_type),
+                'party_name': tx['party_name'] or 'সাধারণ পার্টি',
+                'reference': str(ref_no),
+                'payment_method': pm_labels.get(pm, meta.get('paymentMethodName') or pm or 'ব্যাংক'),
+                'note': clean_note,
+            })
+
+        # 2. Expenses paid from this bank
+        exp_qs = Expense.objects.all().order_by('-date', '-created_at', '-id').values(
+            'id', 'title', 'category_name', 'amount', 'date',
+            'payment_method', 'bank_account_id', 'reference_no', 'notes', 'created_at'
+        )
+        for exp in exp_qs:
+            amt = float(exp['amount'] or 0)
+            if amt <= 0:
+                continue
+            exp_pm = (exp['payment_method'] or '').strip().lower()
+            meta, clean_note = _parse_notes(exp['notes'])
+
+            matched = False
+            if exp['bank_account_id'] is not None:
+                matched = (exp['bank_account_id'] == bank.id)
+            else:
+                meta_bid = meta.get('bankId') or meta.get('bank_id')
+                if meta_bid not in (None, ''):
+                    matched = (str(meta_bid).strip() == bank_id_str)
+                elif any(k in exp_pm for k in ('bank', 'ব্যাংক', 'cheque', 'চেক', 'mobile', 'bkash')):
+                    matched = (
+                        _name_matches(meta.get('selectedShopBank'))
+                        or _name_matches(meta.get('bankName'))
+                        or _name_matches(exp['payment_method'])
+                    )
+
+            if not matched:
+                continue
+
+            if exp['created_at'] and exp['date'] and exp['created_at'].date() == exp['date']:
+                exp_dt_iso = exp['created_at'].isoformat()
+            elif exp['date']:
+                exp_dt_iso = f"{exp['date'].isoformat()}T00:00:00"
+            elif exp['created_at']:
+                exp_dt_iso = exp['created_at'].isoformat()
+            else:
+                exp_dt_iso = ''
+
+            entries.append({
+                'id': f"exp_{exp['id']}",
+                'source': 'expense',
+                'date': exp_dt_iso,
+                'direction': 'out',
+                'amount': amt,
+                'type_label': 'খরচ পরিশোধ',
+                'party_name': exp['title'] or exp['category_name'] or 'সাধারণ খরচ',
+                'reference': str(exp['reference_no'] or ''),
+                'payment_method': 'ব্যাংক',
+                'note': clean_note,
+            })
+
+        # Sort newest first
+        entries.sort(key=lambda e: e['date'] or '', reverse=True)
+
+        total_in = sum(e['amount'] for e in entries if e['direction'] == 'in')
+        total_out = sum(e['amount'] for e in entries if e['direction'] == 'out')
+        in_count = sum(1 for e in entries if e['direction'] == 'in')
+        out_count = sum(1 for e in entries if e['direction'] == 'out')
+
+        return Response({
+            'bank': {
+                'id': bank.id,
+                'name': bank.name,
+                'account_number': bank.account_number or '',
+                'branch': bank.branch or '',
+                'balance': float(bank.balance or 0),
+            },
+            'summary': {
+                'total_in': round(total_in, 2),
+                'total_out': round(total_out, 2),
+                'net_flow': round(total_in - total_out, 2),
+                'total_count': len(entries),
+                'in_count': in_count,
+                'out_count': out_count,
+            },
+            'entries': entries,
+        }, status=status.HTTP_200_OK)
+
 from .services import recalculate_product_stock_and_cost
 
 class TransactionViewSet(viewsets.ModelViewSet):
